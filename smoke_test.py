@@ -73,6 +73,15 @@ def main():
         return finish(1)
     slog(f"singers OK first={singers[0]['name']}")
 
+    # 分页总页数（v1.4：歌手页标签须含「/ 共 Y 页」）
+    win._load_singers(0)
+    app.processEvents()
+    _lbl = win.singer_page_label.text()
+    if "/ 共" not in _lbl:
+        slog(f"FAIL singer page label lacks total pages: {_lbl!r}")
+        return finish(1)
+    slog(f"OK singer page label {_lbl}")
+
     # 用已缓存歌曲（7428386.ts）保证快速起播；找不到则搜偏爱
     song = None
     import sqlite3
@@ -88,9 +97,18 @@ def main():
     if not song:
         slog("FAIL no song to order")
         return finish(1)
+    # v1.4：冒烟须与用户恢复队列无关——先清空待播队列并立即播放测试歌，
+    # 否则恢复队列里的旧歌会先被连播，auto-advance 断言必然超时（实测教训）。
+    controller.clear_queue()
     slog(f"order song={song['title']}/{song['singer']} cached={controller.is_cached(song)}")
-    win._order(song)
-    if not wait_for(app, lambda: win.player and win.player.playing, 180, "playback started"):
+    controller.play_immediately(song)
+    if not wait_for(
+        app,
+        lambda: win.player and win.player.playing and controller.current
+        and controller.current["id"] == song["id"],
+        180,
+        "playback started",
+    ):
         return finish(1)
 
     # 播放 10 秒看稳定性指标
@@ -124,12 +142,33 @@ def main():
         return finish(1)
     slog("OK fullscreen exited")
 
-    # 再点一首进队列（验证持久化队列）
+    # 进度条量程（v1.3：必须 0-1000，旧版默认 0-99 导致进度不准）
+    if win.progress.maximum() != 1000:
+        slog(f"FAIL progress range max={win.progress.maximum()}")
+        return finish(1)
+    slog("OK progress range 0-1000")
+
+    # 再点一首进队列（验证持久化队列 + 自动连播）
     res2 = controller.db.search_songs("后来", 0, 5)
     second = next((s for s in res2 if s["id"] != song["id"]), None)
     if second:
         win._order(second)
-        slog(f"queued second={second['title']}")
+        slog(f"queued second={second['title']} cached={controller.is_cached(second)}")
+
+    # 自动连播（v1.3）：seek 到结尾前 3 秒，自然播完应自动切到下一首
+    if second:
+        dur = win.player.duration
+        if dur > 10:
+            win.player.seek(dur - 3)
+            if not wait_for(
+                app,
+                lambda: controller.current and controller.current["id"] == second["id"]
+                and win.player.playing,
+                60,
+                "auto-advance to next song",
+            ):
+                return finish(1)
+            slog("OK auto-advance (连播)")
 
     # seek 到 30 秒后关窗（触发状态保存）
     win.player.seek(30)

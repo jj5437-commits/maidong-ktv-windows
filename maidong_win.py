@@ -435,27 +435,56 @@ class Player:
         self.controller = controller
         self.on_end_file = on_end_file
         self.on_file_loaded = on_file_loaded
-        # v1.2 播放稳定性调优（serpro 用户三首真实 .ts 各 90s 实测对比后定版，
-        # 数据见 BUILD_STATUS.md）：d3d11va 零拷贝硬解（copy 回拷三首 90s 丢
-        # 17/47/34 帧，零拷贝 0/13/0）；framedrop=no 吸收源 TS 不规则时间戳
-        # （7263959 零拷贝+framedrop=no 实测 0 丢帧、A-V 不漂移）；大 demuxer
-        # 缓存+audio-buffer。注：display-resample 实测挂死，已弃用。
-        self.mpv = mpv.MPV(
+        # v1.3 播放稳定性定版（serpro 全屏四组参数各 90s 实测，数据见
+        # BUILD_STATUS.md）：四组丢帧均为 0，差异在呈现层——d3d11va 零拷贝在
+        # AMD 核显上有互操作花屏风险、OpenGL 呈现路径弱；720×480 H.264 软解
+        # 成本极低（CPU ~9%），故定版 hwdec=no + vo=gpu(gpu-api=d3d11) +
+        # framedrop=vo（默认，晚帧在 VO 丢弃，吸收源 TS 不规则时间戳）。
+        # 创建失败时逐级回退，保证任何机器都能起播。
+        # v1.4：收集 mpv 解码/解复用错误计数写入 [stats]，供花屏问题留证
+        # （源 TS 损坏时会出现 mpegts Packet corrupt / 解码错误，计数随之增长）。
+        self._mpv_err_count = 0
+
+        def _mpv_log(lvl, comp, msg):
+            try:
+                low = str(msg).lower()
+                if str(lvl) in ("fatal", "error") or "corrupt" in low or "error while decoding" in low or "conceal" in low:
+                    self._mpv_err_count += 1
+            except Exception:
+                pass
+
+        _base_opts = dict(
             wid=str(int(widget.winId())),
             vo="gpu",
-            hwdec="d3d11va",
             cache="yes",
             demuxer_max_bytes="256MiB",
             demuxer_max_back_bytes="64MiB",
             audio_buffer=1.0,
             hr_seek="yes",
-            framedrop="no",
+            framedrop="vo",
             input_default_bindings=False,
             input_vo_keyboard=False,
             osc=False,
             keep_open=False,
-            log_handler=lambda lvl, comp, msg: None,
+            log_handler=_mpv_log,
         )
+        _attempts = [
+            {"hwdec": "no", "gpu_api": "d3d11"},
+            {"hwdec": "no"},
+            {"hwdec": "auto-copy-safe"},
+        ]
+        self.mpv = None
+        _last_err = None
+        for _extra in _attempts:
+            try:
+                self.mpv = mpv.MPV(**{**_base_opts, **_extra})
+                log(f"[player] mpv created opts={_extra}")
+                break
+            except Exception as e:  # noqa: BLE001
+                _last_err = e
+                log(f"[player] mpv create failed opts={_extra}: {type(e).__name__}: {e}")
+        if self.mpv is None:
+            raise RuntimeError(f"mpv 创建失败：{_last_err}")
         self.mpv.volume_max = 100
         self._expect_stop = False  # 主动 load/stop 触发的 end-file 不算自然播完
 
@@ -464,7 +493,8 @@ class Player:
             if self._expect_stop:
                 self._expect_stop = False
                 return
-            # reason: 0=EOF, 2=stop, 3=quit, 4=error —— 仅自然播完才切下一首
+            # v1.3 修复连播：python-mpv 的 reason 是 bytes 字符串（如 b'eof'），
+            # 旧代码拿它和整数 (0,4) 比对恒不成立，自然播完永远不切歌。
             reason = None
             try:
                 d = event.as_dict() if hasattr(event, "as_dict") else event
@@ -472,16 +502,27 @@ class Player:
                     reason = d.get("reason")
             except Exception:
                 reason = None
-            if reason is None or reason in (0, 4):
+            if isinstance(reason, bytes):
+                reason = reason.decode("utf-8", "replace")
+            if isinstance(reason, int):
+                reason = {0: "eof", 2: "stop", 3: "quit", 4: "error"}.get(reason, str(reason))
+            log(f"[player] end-file reason={reason!r}")
+            if reason is None or reason in ("eof", "error"):
                 on_end_file()
 
         @self.mpv.event_callback("file-loaded")
         def _loaded(event):
+            self._expect_stop = False
             on_file_loaded()
 
     # ── 基本控制 ──
     def load(self, path):
-        self._expect_stop = True
+        # v1.3：仅当已有文件在播时，load 才会为旧文件发出 end-file(stop)，
+        # 这时才需要吞掉它；无文件时置位会误吞新文件的自然播完（连播 bug）。
+        try:
+            self._expect_stop = self.mpv.path is not None
+        except Exception:
+            self._expect_stop = False
         self.mpv.play(path)
 
     def stop(self):
@@ -535,6 +576,21 @@ class Player:
         except Exception:
             return 0.0
 
+    @property
+    def percent_pos(self):
+        """mpv 内部按 PTS 计算的播放百分比（0-100），与 seek 百分比同源。"""
+        try:
+            v = self.mpv.percent_pos
+            return float(v) if v is not None else None
+        except Exception:
+            return None
+
+    def seek_percent(self, pct):
+        try:
+            self.mpv.command("seek", float(pct), "absolute-percent")
+        except Exception:
+            pass
+
     def set_volume(self, volume_0_100):
         try:
             self.mpv.volume = max(0, min(100, int(volume_0_100)))
@@ -564,12 +620,15 @@ class Player:
                 return default
 
         avsync = prop("avsync", None)
+        asc = prop("audio_speed_correction", None)
         return {
             "drops": prop("frame_drop_count"),
             "dec_drops": prop("decoder_frame_drop_count"),
             "delayed": prop("vo_delayed_frame_count"),
             "avsync": float(avsync) if isinstance(avsync, (int, float)) else 0.0,
+            "asc": float(asc) if isinstance(asc, (int, float)) else 1.0,
             "hwdec": prop("hwdec_current", "?"),
+            "mpv_err": self._mpv_err_count,
         }
 
     # ── 原唱/伴唱 ──
@@ -630,6 +689,12 @@ from PySide6.QtWidgets import (
 PAGE_SIZE = 50
 
 
+def page_label_text(page, total):
+    """分页标签（v1.4）：「第 X 页 / 共 Y 页」，total 为过滤后总数。"""
+    pages = max(1, -(-int(total or 0) // PAGE_SIZE))
+    return f"第 {page + 1} 页 / 共 {pages} 页"
+
+
 def fmt_time(sec):
     sec = max(0, int(sec or 0))
     return f"{sec // 60:02d}:{sec % 60:02d}"
@@ -641,7 +706,19 @@ class SongTable(QTableWidget):
         self.setHorizontalHeaderLabels(["歌名", "歌手", "语种"])
         self.setSelectionBehavior(QTableWidget.SelectRows)
         self.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.horizontalHeader().setStretchLastSection(True)
+        self.setAlternatingRowColors(True)
+        self.setShowGrid(False)
+        self.verticalHeader().setDefaultSectionSize(42)
+        self.verticalHeader().setFixedWidth(44)
+        hh = self.horizontalHeader()
+        hh.setStretchLastSection(False)
+        from PySide6.QtWidgets import QHeaderView
+
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.Fixed)
+        hh.setSectionResizeMode(2, QHeaderView.Fixed)
+        self.setColumnWidth(1, 210)
+        self.setColumnWidth(2, 90)
         self.songs = []
         self.on_order = on_order
         self.on_play = on_play
@@ -658,7 +735,6 @@ class SongTable(QTableWidget):
             self.setItem(i, 0, QTableWidgetItem(s.get("title", "")))
             self.setItem(i, 1, QTableWidgetItem(s.get("singer", "")))
             self.setItem(i, 2, QTableWidgetItem(s.get("language", "")))
-        self.resizeColumnsToContents()
 
     def selected_song(self):
         r = self.currentRow()
@@ -678,6 +754,7 @@ class MainWindow(QMainWindow):
         self._last_cursor_pos = None
         self._cursor_idle_s = 0.0
         self._stats_tick = 0
+        self._disp_pct = 0  # 进度条平滑显示值（0-1000），同文件内单调不回退
         self.setWindowTitle(f"{APP_TITLE} v{VERSION}")
         self.setMinimumSize(1024, 640)
         self.resize(1280, 800)
@@ -700,41 +777,70 @@ class MainWindow(QMainWindow):
         self._tick.start(250)
         QTimer.singleShot(300, self._init_player_and_db)
 
-    # ── UI 构建（v1.1：深色 KTV 风，布局模仿安卓电视版） ──
+    # ── UI 构建（v1.3：深色 KTV 风重做，布局模仿安卓电视版） ──
     def _build_ui(self):
         self.setStyleSheet(
-            "QMainWindow, QWidget { background:#14161c; color:#e8e8e8; }"
-            "QLabel { color:#e8e8e8; }"
-            "QPushButton { background:#232733; color:#f5f5f5; border:1px solid #3a4055;"
-            " border-radius:6px; padding:8px 16px; font-size:14px; }"
-            "QPushButton:hover { background:#2e3448; }"
-            "QPushButton:pressed { background:#c8a415; color:#14161c; }"
-            "QLineEdit, QComboBox, QSpinBox { background:#1c1f28; color:#f5f5f5;"
-            " border:1px solid #3a4055; border-radius:6px; padding:6px; font-size:14px; }"
-            "QTableWidget, QListWidget { background:#1c1f28; color:#e8e8e8;"
-            " border:1px solid #3a4055; font-size:15px; gridline-color:#2a2e3d; }"
-            "QTableWidget::item, QListWidget::item { padding:6px; }"
-            "QTableWidget::item:selected, QListWidget::item:selected { background:#c8a415; color:#14161c; }"
-            "QHeaderView::section { background:#232733; color:#f5f5f5; border:1px solid #3a4055;"
-            " padding:6px; font-size:14px; }"
-            "QTabWidget::pane { border:1px solid #3a4055; }"
-            "QTabBar::tab { background:#232733; color:#e8e8e8; padding:10px 22px; font-size:15px;"
-            " border:1px solid #3a4055; border-bottom:none; }"
-            "QTabBar::tab:selected { background:#c8a415; color:#14161c; font-weight:bold; }"
-            "QSlider::groove:horizontal { height:6px; background:#3a4055; border-radius:3px; }"
-            "QSlider::handle:horizontal { width:16px; background:#c8a415; border-radius:8px; margin:-5px 0; }"
-            "QProgressBar { background:#1c1f28; border:1px solid #3a4055; border-radius:4px; text-align:center; }"
-            "QProgressBar::chunk { background:#c8a415; }"
-            "QStatusBar { background:#1c1f28; color:#c8a415; }"
+            "QMainWindow, QWidget { background:#0f1117; color:#eef0f6; }"
+            "QLabel { color:#eef0f6; background:transparent; }"
+            "QFrame#headerBar { background:#1b1e2b; border:1px solid #2c3049; border-radius:10px; }"
+            "QFrame#sidePanel { background:#151824; border:1px solid #2c3049; border-radius:10px; }"
+            "QPushButton { background:#252a3f; color:#f5f6fa; border:1px solid #3d4364;"
+            " border-radius:9px; padding:9px 18px; font-size:15px; min-height:22px; }"
+            "QPushButton:hover { background:#323a58; border-color:#e6b800; }"
+            "QPushButton:pressed { background:#e6b800; color:#14161c; font-weight:bold; }"
+            "QPushButton:disabled { background:#1a1d29; color:#6b7186; border-color:#2c3049; }"
+            "QLineEdit, QComboBox, QSpinBox { background:#171a26; color:#f5f6fa;"
+            " border:1px solid #3d4364; border-radius:8px; padding:8px 10px; font-size:15px; }"
+            "QLineEdit:focus, QComboBox:focus { border-color:#e6b800; }"
+            "QTableWidget, QListWidget { background:#141724; color:#eef0f6;"
+            " border:1px solid #2c3049; border-radius:8px; font-size:16px;"
+            " alternate-background-color:#1a1e2e; outline:none; }"
+            "QTableWidget::item, QListWidget::item { padding:8px 10px; border:none; }"
+            "QTableWidget::item:selected, QListWidget::item:selected { background:#e6b800; color:#14161c; font-weight:bold; }"
+            "QHeaderView::section { background:#20243a; color:#ffd94d; border:none;"
+            " border-bottom:2px solid #e6b800; padding:10px; font-size:15px; font-weight:bold; }"
+            "QTabWidget::pane { border:1px solid #2c3049; border-radius:8px; background:#12141f; }"
+            "QTabBar::tab { background:#1c2033; color:#c9cede; padding:11px 26px; font-size:16px;"
+            " border:1px solid #2c3049; border-bottom:none;"
+            " border-top-left-radius:9px; border-top-right-radius:9px; margin-right:4px; }"
+            "QTabBar::tab:hover { background:#262c47; color:#ffffff; }"
+            "QTabBar::tab:selected { background:#e6b800; color:#14161c; font-weight:bold; }"
+            "QSlider::groove:horizontal { height:8px; background:#2c3049; border-radius:4px; }"
+            "QSlider::sub-page:horizontal { background:#e6b800; border-radius:4px; }"
+            "QSlider::handle:horizontal { width:18px; height:18px; background:#ffd94d;"
+            " border:2px solid #14161c; border-radius:10px; margin:-6px 0; }"
+            "QProgressBar { background:#171a26; border:1px solid #3d4364; border-radius:6px;"
+            " text-align:center; color:#ffd94d; font-size:13px; }"
+            "QProgressBar::chunk { background:#e6b800; border-radius:5px; }"
+            "QStatusBar { background:#151824; color:#ffd94d; font-size:14px; }"
+            "QStatusBar::item { border:none; }"
+            "QSplitter::handle { background:#23273e; }"
+            "QSplitter::handle:horizontal { width:6px; }"
+            "QSplitter::handle:vertical { height:6px; }"
+            "QScrollBar:vertical { background:#171a26; width:12px; border:none; }"
+            "QScrollBar::handle:vertical { background:#3d4364; border-radius:6px; min-height:32px; }"
+            "QScrollBar::handle:vertical:hover { background:#e6b800; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
+            "QRadioButton { font-size:15px; spacing:6px; }"
+            "QTextEdit { background:#141724; color:#eef0f6; border:1px solid #2c3049; border-radius:8px; font-size:14px; }"
         )
         central = QWidget()
         root = QVBoxLayout(central)
-        root.setContentsMargins(8, 8, 8, 8)
+        root.setContentsMargins(12, 12, 12, 10)
+        root.setSpacing(10)
 
         # 顶部信息条（模仿电视版：当前 / 下一首）
+        from PySide6.QtWidgets import QFrame
+
+        header_bar = QFrame()
+        header_bar.setObjectName("headerBar")
+        hlay = QHBoxLayout(header_bar)
+        hlay.setContentsMargins(16, 10, 16, 10)
         self.header_label = QLabel("麦动KTV")
-        self.header_label.setStyleSheet("font-size:17px; font-weight:bold; color:#ffffff; padding:4px;")
-        root.addWidget(self.header_label)
+        self.header_label.setStyleSheet("font-size:19px; font-weight:bold; color:#ffffff;")
+        hlay.addWidget(self.header_label)
+        self.header_bar = header_bar
+        root.addWidget(header_bar)
 
         # 上半区：视频（左） + 右侧面板（歌词 + 已点列表）
         self.top_splitter = QSplitter(Qt.Horizontal)
@@ -745,23 +851,33 @@ class MainWindow(QMainWindow):
         self.video_widget.installEventFilter(self)
         self.top_splitter.addWidget(self.video_widget)
 
-        side_widget = QWidget()
+        from PySide6.QtWidgets import QFrame as _QFrame
+
+        side_widget = _QFrame()
+        side_widget.setObjectName("sidePanel")
         side = QVBoxLayout(side_widget)
+        side.setContentsMargins(14, 12, 14, 12)
+        side.setSpacing(8)
         self.now_label = QLabel("未播放")
-        self.now_label.setStyleSheet("font-size:16px;font-weight:bold;")
+        self.now_label.setStyleSheet("font-size:18px;font-weight:bold;color:#ffd94d;")
         self.now_label.setWordWrap(True)
         side.addWidget(self.now_label)
         self.lyric_cur = QLabel("暂无歌词")
-        self.lyric_cur.setStyleSheet("font-size:20px;color:#c8a415;")
+        self.lyric_cur.setStyleSheet("font-size:23px;font-weight:bold;color:#ffffff;")
         self.lyric_cur.setAlignment(Qt.AlignCenter)
         self.lyric_cur.setWordWrap(True)
         self.lyric_next = QLabel("")
+        self.lyric_next.setStyleSheet("font-size:16px;color:#9aa1b8;")
         self.lyric_next.setAlignment(Qt.AlignCenter)
         self.lyric_next.setWordWrap(True)
         side.addWidget(self.lyric_cur)
         side.addWidget(self.lyric_next)
-        side.addWidget(QLabel("已点列表"))
+        self.queue_title = QLabel("已点列表")
+        self.queue_title.setStyleSheet("font-size:16px;font-weight:bold;color:#ffd94d;")
+        side.addWidget(self.queue_title)
         self.queue_list = QListWidget()
+        self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.queue_list.setTextElideMode(Qt.ElideRight)
         side.addWidget(self.queue_list, 1)
         qrow = QHBoxLayout()
         b_top = QPushButton("置顶")
@@ -800,10 +916,14 @@ class MainWindow(QMainWindow):
         ctrl.addWidget(self.btn_vocal)
         ctrl.addWidget(self.btn_full)
         self.progress = QSlider(Qt.Horizontal)
+        # v1.3 修复进度条：旧代码没设量程（默认 0-99）却按 0-1000 赋值，
+        # 进度条 10% 后就顶满、拖动 seek 也只能跳到前 10%。
+        self.progress.setRange(0, 1000)
         self.progress.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
         self.progress.sliderReleased.connect(self._seek_released)
         ctrl.addWidget(self.progress, 1)
         self.time_label = QLabel("00:00 / 00:00")
+        self.time_label.setStyleSheet("font-size:16px;font-weight:bold;color:#ffd94d;")
         ctrl.addWidget(self.time_label)
         ctrl.addWidget(QLabel("音量"))
         self.volume_slider = QSlider(Qt.Horizontal)
@@ -1123,7 +1243,7 @@ class MainWindow(QMainWindow):
             return
         self.hot_page = page
         self.hot_table.set_songs(songs)
-        self.hot_page_label.setText(f"第 {page + 1} 页")
+        self.hot_page_label.setText(page_label_text(page, self.controller.db.song_count()))
 
     def _do_search(self, page):
         if page < 0:
@@ -1133,13 +1253,15 @@ class MainWindow(QMainWindow):
             return
         if self.rb_singer.isChecked():
             songs = self.controller.db.search_songs_by_singer(kw, page * PAGE_SIZE, PAGE_SIZE)
+            total = self.controller.db.count_search_songs_by_singer(kw)
         else:
             songs = self.controller.db.search_songs(kw, page * PAGE_SIZE, PAGE_SIZE)
+            total = self.controller.db.count_search_songs(kw)
         if not songs and page > 0:
             return
         self.search_page = page
         self.search_table.set_songs(songs)
-        self.search_page_label.setText(f"第 {page + 1} 页，共 {len(songs)} 条")
+        self.search_page_label.setText(f"{page_label_text(page, total)}（共 {total} 条）")
 
     def _load_languages(self):
         langs = ["全部"] + self.controller.db.languages()
@@ -1158,7 +1280,7 @@ class MainWindow(QMainWindow):
         self.cat_page = page
         songs = self.controller.db.songs_by_language(lang, page * PAGE_SIZE, PAGE_SIZE)
         self.cat_table.set_songs(songs)
-        self.cat_page_label.setText(f"第 {page + 1} 页")
+        self.cat_page_label.setText(page_label_text(page, self.controller.db.count_songs_by_language(lang)))
 
     def _load_playlist(self, page):
         row = self.playlist_list.currentRow()
@@ -1169,7 +1291,7 @@ class MainWindow(QMainWindow):
         self.cat_page = page
         songs = self.controller.db.songs_in_playlist(pid, page * PAGE_SIZE, PAGE_SIZE)
         self.cat_table.set_songs(songs)
-        self.cat_page_label.setText(f"第 {page + 1} 页")
+        self.cat_page_label.setText(page_label_text(page, self.controller.db.count_songs_in_playlist(pid)))
 
     # ── 歌手 ──
     def _load_singers(self, page):
@@ -1185,7 +1307,7 @@ class MainWindow(QMainWindow):
         self.singer_list.addItems(
             [f"{s['name']}（{s['songCount']} 首）" for s in singers]
         )
-        self.singer_page_label.setText(f"第 {page + 1} 页")
+        self.singer_page_label.setText(page_label_text(page, self.controller.db.count_singers(kw)))
         if singers:
             self.singer_list.setCurrentRow(0)
 
@@ -1199,20 +1321,23 @@ class MainWindow(QMainWindow):
             return
         self.singer_song_page = page
         self.singer_table.set_songs(songs)
-        self.singer_song_page_label.setText(f"{singer['name']} 第 {page + 1} 页")
+        total = self.controller.db.count_songs_by_singer_id(singer["id"])
+        self.singer_song_page_label.setText(f"{singer['name']} {page_label_text(page, total)}")
 
     def _cat_page(self, delta):
         page = max(0, self.cat_page + delta)
         mode, key = self.cat_mode
         if mode == "lang":
             songs = self.controller.db.songs_by_language(key, page * PAGE_SIZE, PAGE_SIZE)
+            total = self.controller.db.count_songs_by_language(key)
         else:
             songs = self.controller.db.songs_in_playlist(key, page * PAGE_SIZE, PAGE_SIZE)
+            total = self.controller.db.count_songs_in_playlist(key)
         if not songs and delta > 0:
             return
         self.cat_page = page
         self.cat_table.set_songs(songs)
-        self.cat_page_label.setText(f"第 {page + 1} 页")
+        self.cat_page_label.setText(page_label_text(page, total))
 
     # ── 点歌/队列 ──
     def _order(self, song, quiet=False):
@@ -1223,8 +1348,16 @@ class MainWindow(QMainWindow):
 
     def _refresh_queue(self):
         self.queue_list.clear()
-        for s in self.controller.queue:
-            self.queue_list.addItem(f"{s.get('title', '')} - {s.get('singer', '')}")
+        for i, s in enumerate(self.controller.queue):
+            prefix = "下一首 · " if i == 0 else f"{i + 1}. "
+            item = self.queue_list.addItem(f"{prefix}{s.get('title', '')} - {s.get('singer', '')}")
+            if i == 0:
+                it = self.queue_list.item(0)
+                if it is not None:
+                    from PySide6.QtGui import QColor
+
+                    it.setForeground(QColor("#ffd94d"))
+        self.queue_title.setText(f"已点列表（{len(self.controller.queue)} 首）")
         self._refresh_now()
 
     def _queue_top(self):
@@ -1253,6 +1386,8 @@ class MainWindow(QMainWindow):
         if not self.player or not os.path.isfile(path):
             return
         log(f"[player] play {song.get('title')} file={os.path.basename(path)}")
+        self._disp_pct = 0
+        self.progress.setValue(0)
         self._load_lyrics(path)
         self.player.load(path)
         self.player.set_pause(False)
@@ -1299,8 +1434,10 @@ class MainWindow(QMainWindow):
 
     def _seek_released(self):
         self._seeking = False
-        if self.player and self.player.duration > 0:
-            self.player.seek(self.progress.value() / 1000.0 * self.player.duration)
+        self._disp_pct = self.progress.value()
+        if self.player:
+            # 按百分比 seek，与进度条显示同源（percent-pos），不受 TS 时长估算误差影响
+            self.player.seek_percent(self.progress.value() / 10.0)
 
     def _load_lyrics(self, media_path):
         lrc = os.path.splitext(media_path)[0] + ".lrc"
@@ -1314,8 +1451,21 @@ class MainWindow(QMainWindow):
         dur = self.player.duration
         pos = self.player.time_pos
         self.time_label.setText(f"{fmt_time(pos)} / {fmt_time(dur)}")
-        if not self._seeking and dur > 0:
-            self.progress.setValue(int(pos * 1000 / dur))
+        if not self._seeking:
+            # 进度以 mpv percent-pos 为准（与 seek 同源）；源 TS 时间戳不规则会让
+            # 原始值小幅回跳，同文件内做单调钳制，seek/切歌时由 _disp_pct 重置放行。
+            pct = self.player.percent_pos
+            if pct is not None:
+                val = max(0, min(1000, int(pct * 10)))
+            elif dur > 0:
+                val = max(0, min(1000, int(pos * 1000 / dur)))
+            else:
+                val = self._disp_pct
+            if val < self._disp_pct - 30:  # 明显回退（seek/切歌）才跟随
+                self._disp_pct = val
+            elif val > self._disp_pct:
+                self._disp_pct = val
+            self.progress.setValue(self._disp_pct)
         self.controller.playing = self.player.playing
         # 续播状态：进度节流写盘（save_state 内部 2 秒节流）
         if self.controller.current:
@@ -1327,7 +1477,7 @@ class MainWindow(QMainWindow):
             self._stats_tick = 0
             st = self.player.stats()
             log(f"[stats] pos={pos:.1f} drops={st['drops']} dec_drops={st['dec_drops']} "
-                f"delayed={st['delayed']} avsync={st['avsync']:+.3f} hwdec={st['hwdec']}")
+                f"delayed={st['delayed']} avsync={st['avsync']:+.3f} asc={st['asc']:.3f} hwdec={st['hwdec']} mpverr={st['mpv_err']}")
         # 全屏时鼠标静止 3 秒自动隐藏控制条（光标轮询，mpv 嵌入窗口不转发鼠标事件）
         if self._is_fullscreen:
             from PySide6.QtGui import QCursor
@@ -1366,8 +1516,9 @@ class MainWindow(QMainWindow):
         self._is_fullscreen = True
         self.tabs.setVisible(False)
         self.side_widget.setVisible(False)
-        self.header_label.setVisible(False)
+        self.header_bar.setVisible(False)
         self.statusBar().setVisible(False)
+        self.dl_progress.setVisible(False)
         self.ctrl_widget.setVisible(True)
         self._cursor_idle_s = 0.0
         self.showFullScreen()
@@ -1378,7 +1529,7 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.tabs.setVisible(True)
         self.side_widget.setVisible(True)
-        self.header_label.setVisible(True)
+        self.header_bar.setVisible(True)
         self.statusBar().setVisible(True)
         self.ctrl_widget.setVisible(True)
         log("[ui] exit fullscreen")
@@ -1552,6 +1703,15 @@ def run_selftest():
         return finish(1)
     slog(f"singer songs OK n={len(ssongs)} first={ssongs[0]['title']}")
 
+    # 3d) 分页总数（v1.4：歌手/搜索/分类/歌单计数与列表一致）
+    n_singers = db.count_singers("")
+    n_search = db.count_search_songs("偏爱")
+    n_singer_songs = db.count_songs_by_singer_id(s0["id"])
+    if n_singers < len(singers) or n_search < len(results) or n_singer_songs < len(ssongs):
+        slog(f"FAIL counts singers={n_singers} search={n_search} singer_songs={n_singer_songs}")
+        return finish(1)
+    slog(f"counts OK singers={n_singers} search={n_search} singer_songs={n_singer_songs}")
+
     # 3c) 状态持久化往返（v1.1：写 state.json 再读回比对，不动用户真实状态则用临时控制器逻辑）
     try:
         test_state = {"queue": [song], "current": song, "position": 12.5, "vocal_original": True}
@@ -1613,6 +1773,12 @@ def main():
         sys.exit(run_selftest())
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
+    try:
+        from PySide6.QtGui import QFont
+
+        app.setFont(QFont("Microsoft YaHei UI", 10))
+    except Exception:
+        pass
     cfg = load_config()
     os.makedirs(cfg["cache_dir"], exist_ok=True)
     controller = Controller(cfg)

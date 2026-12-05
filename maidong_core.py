@@ -25,7 +25,7 @@ from urllib.parse import quote, urlparse
 import requests
 
 APP_NAME = "MaidongKTVWin"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.4.0"
 
 # ── 曲库同步（MuseDbSync.kt 镜像） ──────────────────────────────
 RSA_PUB_B64 = (
@@ -558,6 +558,72 @@ class MuseDb:
 
     def song_count(self):
         return self._count("SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL")
+
+    # ── 分页总数（v1.4：界面显示「第 X 页 / 共 Y 页」） ──
+    def count_search_songs(self, keyword, language=None):
+        q = (keyword or "").strip()
+        if not q:
+            return 0
+        args = []
+        cond = _text_condition(q, "s.", ["name", "name_cap", "name_full", "name_trim"], args)
+        lang_cond = ""
+        if language and language != "全部":
+            args.append(language)
+            lang_cond = " AND s.lang=?"
+        return self._count(
+            f"SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND {cond}{lang_cond}",
+            args,
+        )
+
+    def count_search_songs_by_singer(self, keyword):
+        q = (keyword or "").strip()
+        if not q:
+            return 0
+        args = []
+        cond = _text_condition(q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args)
+        return self._count(
+            "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND EXISTS ("
+            "SELECT 1 FROM song_singer_relations ssr "
+            "INNER JOIN singers sg ON sg.id=ssr.singer_id "
+            f"WHERE ssr.song_id=s.id AND sg.deleted_at IS NULL AND {cond})",
+            args,
+        )
+
+    def count_songs_by_language(self, language):
+        if not language or language == "全部":
+            return self.song_count()
+        return self._count(
+            "SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL AND lang=?",
+            (language,),
+        )
+
+    def count_songs_in_playlist(self, playlist_id):
+        return self._count(
+            "SELECT COUNT(*) FROM songs s INNER JOIN playlist_songs ps ON s.id=ps.song_id "
+            "WHERE ps.playlist_id=? AND s.deleted_at IS NULL",
+            (playlist_id,),
+        )
+
+    def count_singers(self, keyword):
+        q = (keyword or "").strip()
+        args = []
+        cond = ""
+        if q:
+            cond = " AND " + _text_condition(q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args)
+        return self._count(
+            "SELECT COUNT(*) FROM singers sg "
+            "WHERE sg.deleted_at IS NULL AND sg.name IS NOT NULL AND sg.name<>'' "
+            f"{cond}",
+            args,
+        )
+
+    def count_songs_by_singer_id(self, singer_id):
+        return self._count(
+            "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND EXISTS ("
+            "SELECT 1 FROM song_singer_relations ssr "
+            "WHERE ssr.song_id=s.id AND ssr.singer_id=?)",
+            (singer_id,),
+        )
 
     def search_songs(self, keyword, offset, limit, language=None):
         q = (keyword or "").strip()
