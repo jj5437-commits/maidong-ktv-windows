@@ -1823,6 +1823,14 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
     try:
+        from PySide6.QtGui import QIcon
+
+        _icon_path = os.path.join(_BASE, "icon.png")
+        if os.path.exists(_icon_path):
+            app.setWindowIcon(QIcon(_icon_path))
+    except Exception:
+        pass
+    try:
         from PySide6.QtGui import QFont
 
         app.setFont(QFont("Microsoft YaHei UI", 10))
