@@ -25,7 +25,7 @@ from urllib.parse import quote, urlparse
 import requests
 
 APP_NAME = "MaidongKTVWin"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 
 # ── 曲库同步（MuseDbSync.kt 镜像） ──────────────────────────────
 RSA_PUB_B64 = (
@@ -780,4 +780,187 @@ def download_song(url, dest_path, on_progress=None, logger=None):
                     on_progress(done, total)
     os.replace(part, dest_path)
     log_line(logger, f"[download] done file={os.path.basename(dest_path)} bytes={done} elapsed={time.time()-t0:.1f}s")
+    # 源站下发的是加密 TS（512 字节头 + AES 分段加密），电视版下载后会解密；
+    # 此前 Windows 版缺失此步，直接播放加密文件导致周期性花屏（v1.5 修复）。
+    ensure_decrypted(dest_path, logger=logger)
     return done
+
+
+# ────────────────────────── TS 解密（安卓版 TsDecryptor 移植） ──────────────────────────
+
+_TS_HEADER_SIZE = 512
+_TS_PACKET_SIZE = 188
+_TS_MAX_VALIDATION_PACKETS = 32 * 1024
+_TS_SIGNATURES = [b"THUNDERCRYP3", b"HHCMUSECRYP1", b"HHCMUSECRYP2"]
+_TS_KEY_TABLES = [
+    [
+        "c6d3cdd0f1ebf5ded4d7d3cebbd3dad2cecdd0b8deaccbead2c5cac3c2dba6ac",
+        "f5deebd8d3ced7b9dad2d3d8d0bcd9f6cbd7c9c2cab1d0f0a6f8d0afd0d3b9d4",
+        "c3d4d7b2c2d5aaeecbd3b7dcbcc6b4f4b7d4b2b2fed5e0cbd3d5b2d7c6b7cef3",
+        "b6bdaea7ced2d2b4aac1bbd3cbc8b7d6aacbbdaecbd4cbb5f9daddc0cecbe4d7",
+        "d7d3d4dde8cedaf3c7b4cbddd2d3aee7f5d6d6b2d2aed0c9cbcddbb2ddf0e6c9",
+        "b4d3d3b0d9d6cbe2e2aeaea2d6b8c7b2c3c9e5bbd6d9c7bcaee2d2dababac1b2",
+        "d9d6cbe2e2aeaea2d6b2c7b2c3e0e5bbd6d9c7bcaee2d2dababad6b2d3d3b1bb",
+        "e2aeaea2d69dc7b2c35fe5bbd6d9c7bcaee2d2dababac2b2d3d3d9bbd6cbe2f0",
+        "97bbecd2fab782f0c1d0f6b3bab2c8a9dec7d0ec62fdf8b1d3d2cebccef5c4dd",
+        "eadcd4eecad6d3bec7ae81fde6badcd7eecf98d3c1f6d1cefac8d4c2b6d2c4c6",
+        "e7bed4c1b5fdd8bcbfd7d0c867d3cbcbd1d4d1d6d4d8e1c8c4c7d1d6eedee1c8",
+        "f2b1c8bdbbd4cfeff1b0d0f0d3cbddd4cec492d8d3c2b3e1daedb5fdb1bcf0d0",
+        "d3cdd2d6d2f5d1dc81c1b3ba90eec2ee81cecece90c5fdc4ceb2d4cdc4bbd5f5",
+        "f5cbaee0b9c9e8cafafae5bfcdcebccef5acc3c4b9d6bccdfadcc3f5bfd6b6d2",
+        "d6d3c3b7dcdad2f4b7d6b3c3fedca3f4baccd2c2eeecf3e3b7c3cabdfefcbfab",
+        "e0b4e4f8b8c9c9d3a3a5cfdad2cab5d2f3a6dbf3d6bfd2bfaecbcba5cec5bcc3",
+    ],
+    [
+        "d7cad2d3d3b1e0d0d4cfcbc5bbb0b5f3d1d6d4d7a7aec3d4b6b2bad4f8bbf5b6",
+        "d3cfd2d0b2b6d5d2bbf8dfb2babacebec3c3b4fdb7d7d6d7b8f7aed3c9c2d3ce",
+        "cec4babde1b1f5bbc9b6d3b6edf8ebf8ceb2c5b2aabbf3bbc8d6d3d0cbd2d1c5",
+        "f6f8dad0d4d0b6d3f2c5f8d0b5b7c7d3dcbad7e0bdb0c8c1f7aecaa6b6d6d0d4",
+        "d4b1d2d7bbd8d3d3ceced7b2b4bdd3bbd1d6d4d6a7aebbd8ced1bed4e1a7fdf2",
+        "d3d3d3eec7b9d6d2ddb1c1b2ced4d3b1cabbdad8d3b7cacedaf2c7c5d7d7b0c6",
+        "d6d7b9c3aed3dbbbc7d4c6b9f3bbe4dbd6b8d6c6aeb8bee4d3d4b8d0ebdab8d0",
+        "d0aabbaecbbad2d2f9cdd4e0b2b6c0b2bbf8f1bbd0babdbfd0cddac9d6b2d6d0",
+        "d7b1b0b6d3a5b2f8cabec3c9b3d3f4f7ceced3d3dededadac7c7cad1f3f3c2d4",
+        "f8c3d3c6c0c0b9c8d6f1b1e7b8d5d4c7bbdfbbd0b6d2cac8f8b2abe7bad7d4b4",
+        "d6bbd2d5aebcb2feb2b2d7d2bbbbd3d4bcd6d4b5baaabbc2d6c8cec6aacbaaa9",
+        "aee2c0ebd2b6d6d6d4f8aeaed0ced2d2ccded4d4c3b3b5c0f1dcc2f1c3b5c6d3",
+        "cbb4b2dcb3d3bbb2c6d0d3d7dfc4e2d3cacbbeceaef9d8cab6d3c3d0f8fbcfa2",
+        "aee1c0cfd2d6d6ced4aeaee4c0d2d2b2f1d4d4aecbc0c0cec0f1f1cad4bcc3d0",
+        "bebad0c4b4f5a2d1bad7d7d3ced3d3d0d2cfd4cad4c4bbc2b1cec9b5f0caabdc",
+        "bda2dee4d2bbd7cbe0d8d3f9d7d2d4d2e3b2bbd4d2b2cab9d4bbd3dbb7d3c6c6",
+    ],
+    [
+        "b1b4d6d6f8f3aeaed5cab5b5dfc2d8c0b9cbb4b2fac0e6bbd6c9cdbfaefaf6c9",
+        "c0dac9c9d5c9d3d3dfcfebebc1cdd6d6eeacaeaec3d2cbc9f1e2c0fad3bfbfb6",
+        "d5b5b7bddfc0b2abc7d6b4c4faf7cbaad6d3ceb2c6c3e5bbb9d2d5ced9b2dfc5",
+        "a8f8bfcdc1d6d7b7eedae4a3cacacacaebebebebd0c7c1c3d0bfb7f7b1cac9ce",
+        "ced7d5d6aaf4dfc6d6c6d2c8aee4f2a8cacdc0d2c6e2fbb2d2cab6b1d4c6f8f8",
+        "f8f8f8f8c8b1b1c4a1b8dcd3d6d6d6d6aeaeaeaecac7c5b1b5bfadb0b6b6b6b6",
+        "c3b5cecbedc3b4e3cbcbd5b2e3e3bdbbcab6b6caa4e0f8a4d5d2c3d5dfb2eddf",
+        "e1cbf2b8b8b4c7d4eff8a7f2b3bcc0c4b5d7efdac7cac0cda7aea1e2b3cdc1d6",
+        "b6b9c7d4dba5fcf2b1b3beb9f8c7c3fab4d4b1d3ecf2a9c3c8c1cab2f1a6a6bb",
+        "d9aef8fbcebebed5b4c3c3dfb6d2b6cec3b2f8b4c7b7b9d6c9f2faaed6b1c0d3",
+        "c8d2b9d7a1f2cae3d3c1bed2c3b8fcb2d3d3cab9dadab3fab9b5bfd6fad0c9ae",
+        "a6dad9aec7d0d0c8fce9d5a5d6d3d6c6d0daaee4d4bcb7c6add2d1dfc4b0cab9",
+        "d2b6b8cebbfed1e1d6cad2b6d3aebbfeb5d6cacab1d3afaecebdb5cae1d9b1af",
+        "d3e4aed0b6c9cab6f8c6c7f8b3b6ced2cbf8bde6d6d1cac7aef8a4bfd7d6b5b9",
+        "b9bebec2fafcfcc3b4ceb4ceceaaceaad6c9d6c9aecfaecfc8c6c8c6abc6abc6",
+        "f8f8dff8c7c9d2b7fcc6b2a5c8d6b9c4cbaecab1d6c9c9c6aec6cfe4b1d5b1b4",
+    ],
+]
+
+
+def is_encrypted_ts(path):
+    """与安卓版 isEncrypted 一致：首字节非 0x47，或 500 处签名命中。"""
+    try:
+        if not path or not os.path.exists(path) or os.path.getsize(path) < _TS_HEADER_SIZE:
+            return False
+        with open(path, "rb") as f:
+            first = f.read(1)
+            if not first:
+                return False
+            if first[0] != 0x47:
+                return True
+            f.seek(500)
+            return f.read(12) in _TS_SIGNATURES
+    except Exception:
+        return False
+
+
+def _ts_resolve_key(header):
+    sig = bytes(header[500:512])
+    for i, s in enumerate(_TS_SIGNATURES):
+        if sig == s:
+            return bytes.fromhex(_TS_KEY_TABLES[i][header[53] & 0x0F])
+    raise ValueError("Unknown Thunder encryption signature")
+
+
+def _ts_should_decrypt(segment_index, first_encrypted_segment, interval):
+    if interval == 0:
+        return True
+    return segment_index == first_encrypted_segment or (
+        segment_index > first_encrypted_segment and segment_index % interval == 1
+    )
+
+
+def _ts_is_valid(path):
+    size = os.path.getsize(path)
+    packet_count = min(size // _TS_PACKET_SIZE, _TS_MAX_VALIDATION_PACKETS)
+    if packet_count == 0:
+        return False
+    with open(path, "rb") as f:
+        for _ in range(packet_count):
+            packet = f.read(_TS_PACKET_SIZE)
+            if len(packet) < _TS_PACKET_SIZE or packet[0] != 0x47:
+                return False
+    return True
+
+
+def decrypt_ts_file(input_path, output_path):
+    """解密到 output_path，成功返回 True（与安卓版 decryptFile 行为一致）。"""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    if not os.path.exists(input_path) or os.path.getsize(input_path) <= _TS_HEADER_SIZE:
+        return False
+    try:
+        with open(input_path, "rb") as fin:
+            header = fin.read(_TS_HEADER_SIZE)
+            if len(header) < _TS_HEADER_SIZE:
+                return False
+            key = _ts_resolve_key(header)
+            segment_size = header[452] * 1024
+            mode = header[453]
+            interval = header[454]
+            first_encrypted = header[457]
+            if segment_size <= 0:
+                raise ValueError("Invalid encrypted segment size")
+            if mode != 0:
+                raise ValueError(f"Unsupported Thunder encryption mode: {mode}")
+            decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+            os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+            segment_index = 0
+            with open(output_path, "wb") as fout:
+                while True:
+                    segment = fin.read(segment_size)
+                    if not segment:
+                        break
+                    if _ts_should_decrypt(segment_index, first_encrypted, interval):
+                        enc_len = len(segment) - (len(segment) % 16)
+                        if enc_len > 0:
+                            fout.write(decryptor.update(segment[:enc_len]))
+                            if enc_len < len(segment):
+                                fout.write(segment[enc_len:])
+                        else:
+                            fout.write(segment)
+                    else:
+                        fout.write(segment)
+                    segment_index += 1
+                fout.write(decryptor.finalize())
+        if os.path.getsize(output_path) != os.path.getsize(input_path) - _TS_HEADER_SIZE:
+            raise ValueError("Decrypted file length mismatch")
+        if not _ts_is_valid(output_path):
+            raise ValueError("Decrypted TS validation failed")
+        return True
+    except Exception:
+        try:
+            if os.path.exists(output_path):
+                os.remove(output_path)
+        except Exception:
+            pass
+        return False
+
+
+def ensure_decrypted(path, logger=None):
+    """若文件是加密 TS 则原地解密（写 .decrypted 后替换），返回是否已是可播状态。"""
+    if not is_encrypted_ts(path):
+        return True
+    tmp = path + ".decrypted"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    ok = decrypt_ts_file(path, tmp)
+    if ok:
+        os.replace(tmp, path)
+        log_line(logger, f"[decrypt] ok file={os.path.basename(path)}")
+        return True
+    log_line(logger, f"[decrypt] FAILED file={os.path.basename(path)}")
+    return False

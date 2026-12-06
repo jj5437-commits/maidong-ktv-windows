@@ -314,11 +314,29 @@ class Controller(QObject):
     # ── 下载后播放（下载完成才交给播放器） ──
     def ensure_and_play(self, song):
         if self.is_cached(song):
-            self.play_now.emit({**song, "localPath": self.cache_path(song)})
+            path = self.cache_path(song)
+            if core.is_encrypted_ts(path):
+                # 旧缓存是加密 TS（v1.5 前下载未解密），后台解密后再播，避免卡界面
+                self.status_msg.emit(f"正在解密：{song.get('title', '')}")
+                threading.Thread(target=self._decrypt_and_play, args=(song,), daemon=True).start()
+                return
+            self.play_now.emit({**song, "localPath": path})
             self._predownload_next()
             return
         self.status_msg.emit(f"正在下载：{song.get('title', '')}")
         threading.Thread(target=self._download_worker, args=(song, True), daemon=True).start()
+
+    def _decrypt_and_play(self, song):
+        path = self.cache_path(song)
+        ok = core.ensure_decrypted(path, logger=log)
+        if not ok:
+            self.download_failed.emit(song, "歌曲解密失败，请删除缓存后重试")
+            return
+        with self._lock:
+            still_current = self.current and self.current["id"] == song["id"]
+        if still_current:
+            self.play_now.emit({**song, "localPath": path})
+            self._predownload_next()
 
     def _predownload_next(self):
         with self._lock:
@@ -333,6 +351,7 @@ class Controller(QObject):
         self._downloading.add(sid)
         try:
             if self.is_cached(song):
+                core.ensure_decrypted(self.cache_path(song), logger=log)
                 if play_after:
                     self.play_now.emit({**song, "localPath": self.cache_path(song)})
                 return
@@ -1760,7 +1779,37 @@ def run_selftest():
         slog(f"FAIL mpv init {type(e).__name__}: {e}")
         return finish(1)
 
-    # 6) 心跳（非致命）
+    # 6) TS 解密往返（构造加密文件→解密→比对；v1.5 新增）
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        plain = (b"\x47\x40\x11\x10" + bytes(184)) * 64  # 64 个伪 TS 包
+        header = bytearray(512)
+        header[53] = 0  # key index 0
+        header[452] = 8  # segmentSize = 8KB
+        header[453] = 0  # mode
+        header[454] = 0  # interval=0 → 每段都解密
+        header[457] = 0
+        header[500:512] = b"THUNDERCRYP3"
+        key = bytes.fromhex(core._TS_KEY_TABLES[0][0])
+        enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+        enc_len = len(plain) - (len(plain) % 16)
+        payload = enc.update(plain[:enc_len]) + enc.finalize() + plain[enc_len:]
+        enc_path = os.path.join(DATA_DIR, "decrypt_selftest.ts")
+        with open(enc_path, "wb") as f:
+            f.write(bytes(header) + payload)
+        assert core.is_encrypted_ts(enc_path)
+        assert core.ensure_decrypted(enc_path, logger=log)
+        with open(enc_path, "rb") as f:
+            back = f.read()
+        os.remove(enc_path)
+        assert back == plain
+        slog("ts decrypt roundtrip OK")
+    except Exception as e:
+        slog(f"FAIL ts decrypt roundtrip {type(e).__name__}: {e}")
+        return finish(1)
+
+    # 7) 心跳（非致命）
     status = core.send_heartbeat(boot=True, logger=log)
     slog(f"heartbeat HTTP {status} (non-fatal)")
 

@@ -27,23 +27,26 @@
 
 ## 🚀 使用
 
-1. 到 [Releases](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest) 下载 `麦动KTV-Windows版-v1.4.exe`
+1. 到 [Releases](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest) 下载 `麦动KTV-Windows版-v1.5.exe`
 2. 双击运行。首次启动会提示下载曲库（约 430MB，解压后约 1GB，
    存 `%LOCALAPPDATA%\MaidongKTVWin\`）
 3. 搜歌 → 点歌 → 开唱
 
 > 歌曲缓存默认在 `%LOCALAPPDATA%\MaidongKTVWin\cloud-song\`，设置里可改目录。
-> 自测：`麦动KTV-Windows版-v1.4.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
+> 自测：`麦动KTV-Windows版-v1.5.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
 
 > ⚠️ 歌曲源有按出口 IP 的试用窗口风控，取址失败时程序会明确提示，稍后再试即可；
 > 源站协议变更时需更新取址配置（见 `maidong_core.py` 顶部常量）。
 
 ## 📝 更新记录
 
+**v1.5**：修复播放花屏——源站下发的是加密 TS（512 字节头 + AES-256-ECB
+分段加密），安卓版下载后有解密步骤，Windows 版此前漏了解密直接播放加密
+文件导致周期性花屏。现移植 TsDecryptor：下载完成后自动解密，旧缓存打开
+时自动解密修复（无需重下）。v1.4「源站文件损坏」结论更正：文件本身完好。
+
 **v1.4**：全部列表分页加「第 X 页 / 共 Y 页」（搜索另加总条数）；
-播放日志加解码错误计数。花屏经定位为源站 TS 文件本身损坏
-（软/硬解同一时间点、参数对比不变），播放器层面无法消除，
-保持 v1.3 软解参数（硬解回拷实测更差）。
+播放日志加解码错误计数；保持 v1.3 软解参数（硬解回拷实测更差）。
 
 **v1.3**：修复进度条量程错误（0–99 按 0–1000 赋值，显示与拖动都准了）；
 修复歌曲不能连播（播完信号类型比对恒假）；
