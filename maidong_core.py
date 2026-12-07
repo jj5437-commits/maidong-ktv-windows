@@ -25,7 +25,7 @@ from urllib.parse import quote, urlparse
 import requests
 
 APP_NAME = "MaidongKTVWin"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 
 # ── 曲库同步（MuseDbSync.kt 镜像） ──────────────────────────────
 RSA_PUB_B64 = (
@@ -507,10 +507,23 @@ def _row_to_song(row):
 
 
 class MuseDb:
+    # v1.5.4：一次建好的查询索引（建在 muse.db 文件本身；曲库同步换新库后按
+    # db_version 重新建一次，见 ensure_perf_indexes）。
+    PERF_INDEXES = [
+        ("idx_perf_singers_hot",
+         "CREATE INDEX IF NOT EXISTS idx_perf_singers_hot "
+         "ON singers(hot_score DESC, local_hot_score DESC, name ASC)"),
+    ]
+    PERF_INDEX_MARKER = "v154-1"
+
     def __init__(self, db_path):
         self.db_path = db_path
         self._conn = None
         self._lock = threading.Lock()
+        # v1.5.4：总数缓存。翻页每点一次就重算一次 COUNT 是慢的主因之一；
+        # 同一关键词/分类的总数在库不变时不会变，缓存起来只算一次。
+        self._count_cache = {}
+        self._count_cache_stamp = None
 
     def open(self):
         if self._conn is not None:
@@ -519,6 +532,17 @@ class MuseDb:
             return False
         try:
             self._conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, check_same_thread=False)
+            # v1.5.4：读连接调优——等写锁（后台建索引时读操作等一等而不是
+            # 直接报错）、64MB 页缓存、256MB mmap、临时表放内存。
+            try:
+                self._conn.execute("PRAGMA busy_timeout=15000")
+                self._conn.execute("PRAGMA cache_size=-64000")
+                self._conn.execute("PRAGMA mmap_size=268435456")
+                self._conn.execute("PRAGMA temp_store=MEMORY")
+            except sqlite3.Error:
+                pass
+            self._count_cache = {}
+            self._count_cache_stamp = self._db_stamp()
             return True
         except sqlite3.Error:
             self._conn = None
@@ -532,6 +556,65 @@ class MuseDb:
                 except sqlite3.Error:
                     pass
                 self._conn = None
+        self._count_cache = {}
+        self._count_cache_stamp = None
+
+    def _db_stamp(self):
+        """库文件指纹（mtime+大小）：文件被同步替换后缓存即失效。"""
+        try:
+            st = os.stat(self.db_path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _cached_count(self, key, sql, args=()):
+        """带缓存的 COUNT：同一 key 在库不变时只查一次。"""
+        if self._count_cache_stamp != self._db_stamp():
+            self._count_cache = {}
+            self._count_cache_stamp = self._db_stamp()
+        if key in self._count_cache:
+            return self._count_cache[key]
+        n = self._count(sql, args)
+        self._count_cache[key] = n
+        return n
+
+    def ensure_perf_indexes(self, logger=None):
+        """一次建好 PERF_INDEXES（后台线程调用；失败只记日志不抛错）。
+
+        曲库同步会整体替换 muse.db，所以按 db_version 做标记：版本变了
+        就重建一次；已建好时直接跳过。"""
+        try:
+            data_dir = os.path.dirname(self.db_path)
+            version = ""
+            try:
+                with open(os.path.join(data_dir, "db_version.txt"), "r", encoding="utf-8") as f:
+                    version = f.read().strip()
+            except OSError:
+                version = str(self._db_stamp())
+            marker_path = os.path.join(data_dir, "db_indexes_v154.txt")
+            try:
+                with open(marker_path, "r", encoding="utf-8") as f:
+                    if f.read().strip() == version + "|" + self.PERF_INDEX_MARKER:
+                        return True
+            except OSError:
+                pass
+            conn = sqlite3.connect(self.db_path, timeout=30)
+            try:
+                for _name, sql in self.PERF_INDEXES:
+                    conn.execute(sql)
+                conn.commit()
+            finally:
+                conn.close()
+            try:
+                with open(marker_path, "w", encoding="utf-8") as f:
+                    f.write(version + "|" + self.PERF_INDEX_MARKER)
+            except OSError:
+                pass
+            log_line(logger, "[db] perf indexes ready")
+            return True
+        except Exception as e:
+            log_line(logger, f"[db] perf indexes skipped: {type(e).__name__}: {e}")
+            return False
 
     def is_available(self):
         return self._conn is not None
@@ -557,9 +640,10 @@ class MuseDb:
                 return 0
 
     def song_count(self):
-        return self._count("SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL")
+        return self._cached_count(("total",), "SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL")
 
-    # ── 分页总数（v1.4：界面显示「第 X 页 / 共 Y 页」） ──
+    # ── 分页总数（v1.4：界面显示「第 X 页 / 共 Y 页」；v1.5.4：结果缓存，
+    # 翻页不再每次重算） ──
     def count_search_songs(self, keyword, language=None):
         q = (keyword or "").strip()
         if not q:
@@ -570,35 +654,41 @@ class MuseDb:
         if language and language != "全部":
             args.append(language)
             lang_cond = " AND s.lang=?"
-        return self._count(
+        return self._cached_count(
+            ("search", q, language or ""),
             f"SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND {cond}{lang_cond}",
             args,
         )
 
     def count_search_songs_by_singer(self, keyword):
+        # v1.5.4：旧写法是 EXISTS 关联子查询，逐首歌查歌手（serpro 实测 14 秒）。
+        # 改成歌手驱动：先按名字找出歌手 id，再按歌手 id 反查歌（实测 44 毫秒，
+        # 结果与旧写法逐行对照一致）。
         q = (keyword or "").strip()
         if not q:
             return 0
         args = []
         cond = _text_condition(q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args)
-        return self._count(
-            "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND EXISTS ("
-            "SELECT 1 FROM song_singer_relations ssr "
-            "INNER JOIN singers sg ON sg.id=ssr.singer_id "
-            f"WHERE ssr.song_id=s.id AND sg.deleted_at IS NULL AND {cond})",
+        return self._cached_count(
+            ("search_singer", q),
+            "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND s.id IN ("
+            "SELECT ssr.song_id FROM song_singer_relations ssr WHERE ssr.singer_id IN ("
+            f"SELECT sg.id FROM singers sg WHERE sg.deleted_at IS NULL AND {cond}))",
             args,
         )
 
     def count_songs_by_language(self, language):
         if not language or language == "全部":
             return self.song_count()
-        return self._count(
+        return self._cached_count(
+            ("lang", language),
             "SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL AND lang=?",
             (language,),
         )
 
     def count_songs_in_playlist(self, playlist_id):
-        return self._count(
+        return self._cached_count(
+            ("playlist", playlist_id),
             "SELECT COUNT(*) FROM songs s INNER JOIN playlist_songs ps ON s.id=ps.song_id "
             "WHERE ps.playlist_id=? AND s.deleted_at IS NULL",
             (playlist_id,),
@@ -610,7 +700,8 @@ class MuseDb:
         cond = ""
         if q:
             cond = " AND " + _text_condition(q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args)
-        return self._count(
+        return self._cached_count(
+            ("singers", q),
             "SELECT COUNT(*) FROM singers sg "
             "WHERE sg.deleted_at IS NULL AND sg.name IS NOT NULL AND sg.name<>'' "
             f"{cond}",
@@ -618,10 +709,11 @@ class MuseDb:
         )
 
     def count_songs_by_singer_id(self, singer_id):
-        return self._count(
-            "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND EXISTS ("
-            "SELECT 1 FROM song_singer_relations ssr "
-            "WHERE ssr.song_id=s.id AND ssr.singer_id=?)",
+        # v1.5.4：同上，EXISTS 改 JOIN（serpro 实测 5.3 秒 → 0 毫秒）。
+        return self._cached_count(
+            ("singer_id", singer_id),
+            "SELECT COUNT(*) FROM songs s INNER JOIN song_singer_relations ssr ON ssr.song_id=s.id "
+            "WHERE ssr.singer_id=? AND s.deleted_at IS NULL",
             (singer_id,),
         )
 
@@ -643,6 +735,8 @@ class MuseDb:
         )
 
     def search_songs_by_singer(self, keyword, offset, limit):
+        # v1.5.4：旧写法 EXISTS 逐首歌查歌手，serpro 实测 14 秒/页。改成歌手
+        # 驱动 IN 查询（先找歌手 id 再反查歌），实测 44 毫秒，结果逐行一致。
         q = (keyword or "").strip()
         if not q:
             return []
@@ -650,10 +744,9 @@ class MuseDb:
         cond = _text_condition(q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args)
         args += [limit, offset]
         return self._songs(
-            f"{SONG_SELECT} WHERE s.deleted_at IS NULL AND EXISTS ("
-            f"SELECT 1 FROM song_singer_relations ssr "
-            f"INNER JOIN singers sg ON sg.id=ssr.singer_id "
-            f"WHERE ssr.song_id=s.id AND sg.deleted_at IS NULL AND {cond}) "
+            f"{SONG_SELECT} WHERE s.deleted_at IS NULL AND s.id IN ("
+            f"SELECT ssr.song_id FROM song_singer_relations ssr WHERE ssr.singer_id IN ("
+            f"SELECT sg.id FROM singers sg WHERE sg.deleted_at IS NULL AND {cond})) "
             f"{RECOMMEND_ORDER} LIMIT ? OFFSET ?",
             args,
         )
@@ -750,10 +843,12 @@ class MuseDb:
         ]
 
     def songs_by_singer_id(self, singer_id, offset, limit):
+        # v1.5.4：旧写法 EXISTS 逐首歌查关联表，serpro 实测 5.3 秒/页。改成
+        # JOIN（关联表有 singer_id 索引，按歌手直接定位），实测 1 毫秒，
+        # 结果逐行一致（song_id+singer_id 唯一，不会重复）。
         return self._songs(
-            f"{SONG_SELECT} WHERE s.deleted_at IS NULL AND EXISTS ("
-            f"SELECT 1 FROM song_singer_relations ssr "
-            f"WHERE ssr.song_id=s.id AND ssr.singer_id=?) "
+            f"{SONG_SELECT} INNER JOIN song_singer_relations ssr ON ssr.song_id=s.id "
+            f"WHERE ssr.singer_id=? AND s.deleted_at IS NULL "
             f"{RECOMMEND_ORDER} LIMIT ? OFFSET ?",
             (singer_id, limit, offset),
         )

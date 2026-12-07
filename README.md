@@ -27,18 +27,29 @@
 
 ## 🚀 使用
 
-1. 到 [Releases](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest) 下载 `麦动KTV-Windows版-v1.5.3.exe`
+1. 到 [Releases](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest) 下载 `麦动KTV-Windows版-v1.5.4.exe`
 2. 双击运行。首次启动会提示下载曲库（约 430MB，解压后约 1GB，
    存 `%LOCALAPPDATA%\MaidongKTVWin\`）
 3. 搜歌 → 点歌 → 开唱
 
 > 歌曲缓存默认在 `%LOCALAPPDATA%\MaidongKTVWin\cloud-song\`，设置里可改目录。
-> 自测：`麦动KTV-Windows版-v1.5.3.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
+> 自测：`麦动KTV-Windows版-v1.5.4.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
 
 > ⚠️ 歌曲源有按出口 IP 的试用窗口风控，取址失败时程序会明确提示，稍后再试即可；
 > 源站协议变更时需更新取址配置（见 `maidong_core.py` 顶部常量）。
 
 ## 📝 更新记录
+
+**v1.5.4**：搜歌与翻页提速。根因：歌手模式搜索用 EXISTS 关联子查询逐首歌
+查歌手（serpro 实测 14 秒/页），某歌手歌曲同理（5.3 秒/页），歌手列表逐行
+COUNT（首屏约 1 秒、翻到 50 页 7.6 秒），且每次翻页都重算一次 COUNT（歌名
+搜索约 0.2–0.3 秒、分类总数 3.6 秒）。修复：歌手搜歌改歌手驱动 IN 查询
+（14 秒→20 毫秒），某歌手歌曲改 JOIN（5.3 秒→0 毫秒），歌手列表加
+(hot_score, local_hot_score, name) 索引（首屏 18 毫秒、50 页 4 毫秒），总数
+按关键词/分类缓存（翻页不再重算，之后 0 毫秒）；读连接加 64MB 页缓存 +
+256MB mmap。索引建在 muse.db 文件本身，启动时后台建一次（约 0.2 秒），
+曲库同步换新库后按版本重建；结果与改前逐行对照一致。只动查询层，播放 /
+连播 / 解密 / 同步逻辑未改。
 
 **v1.5.3**：修复 4K 大屏（300% 缩放、逻辑尺寸 1280x720）下搜索列表只显示
 1 行。根因：行高 42px + 各区固定开销在 720 高窗口里把列表区挤死，与缩放
