@@ -21,7 +21,8 @@ import time
 # 则用 brew 的 /opt/homebrew/opt/mpv/lib。找不到也不在这里报错，
 # 留给 Player 初始化时报（带平台指引）。
 _IS_DARWIN = sys.platform == "darwin"
-_MAC_BUILD = "-mac1" if _IS_DARWIN else ""
+# macOS 版独立编号：从 v1.0 起（功能与 Windows v1.5.4 对齐，版本号不跟 Windows 走）。
+MAC_VERSION = "1.0"
 
 
 def _preload_libmpv(base):
@@ -70,7 +71,7 @@ sys.path.insert(0, _BASE)
 import maidong_core as core
 
 APP_TITLE = "麦动KTV macOS版" if _IS_DARWIN else "麦动KTV Windows版"
-VERSION = core.APP_VERSION + _MAC_BUILD
+VERSION = MAC_VERSION if _IS_DARWIN else core.APP_VERSION
 
 
 def data_dir():
@@ -567,14 +568,14 @@ class Player:
         if self.mpv is None:
             raise RuntimeError(f"mpv 创建失败：{_last_err}")
         self.mpv.volume_max = 100
-        # macOS 属性观察者缓存（v1.5.4-mac1）：vo=gpu 的 Cocoa 输出在（重）建
+        # macOS 属性观察者缓存（mac v1.0）：vo=gpu 的 Cocoa 输出在（重）建
         # 视频链时核心线程等主线程（mp_rendezvous），此时主线程再调同步的
         # mpv_get_property 会死锁（_on_tick 每 250ms 读 time-pos，2026-12-07
         # 冒烟实测卡死于此，sample 见 vo_create → mp_rendezvous）。
         # 故 macOS 上高频属性改走异步观察者缓存，UI 只读缓存；写操作改走
         # 异步 mpv.command。Windows 保持原样（d3d11 路径无此问题）。
         self._obs_cache = {}
-        # macOS：所有 mpv 调用走专用线程（v1.5.4-mac1 续）：vo=gpu 的 Cocoa
+        # macOS：所有 mpv 调用走专用线程（mac v1.0 续）：vo=gpu 的 Cocoa
         # 输出在创建/重配置视频链时，VO 线程 dispatch_sync 等主线程跑
         # runloop（mac_vk_init / mac_vk_reconfig → MacCommon），核心线程
         # 在 vo_create/vo_reconfig 等 VO 线程；此时主线程再调任何 mpv API

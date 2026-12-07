@@ -1,6 +1,6 @@
 #!/bin/bash
 # MaidongKTV macOS build (run ON the Mac mini, in the folder with maidong_win.py).
-# Produces dist/MaidongKTV-Mac-v1.5.4-mac1.app (onedir, windowed).
+# Produces dist/MaidongKTV-Mac-v1.0.app (onedir, windowed).
 # Requires: Homebrew python@3.11 + mpv (brew install python@3.11 mpv).
 set -e
 cd "$(dirname "$0")"
@@ -51,11 +51,11 @@ ADDARGS="--add-binary $LIBMPV:."
 
 echo "[build] PyInstaller..."
 ./venv/bin/python -m PyInstaller --noconfirm --windowed --onedir \
-  --name "MaidongKTV-Mac-v1.5.4-mac1" \
+  --name "MaidongKTV-Mac-v1.0" \
   $ADDARGS $ICONARGS \
   --hidden-import mpv maidong_win.py
 
-APP="dist/MaidongKTV-Mac-v1.5.4-mac1.app"
+APP="dist/MaidongKTV-Mac-v1.0.app"
 
 # PyInstaller 会把 brew 的 libmpv.dylib（符号链接）和 libmpv.2.dylib（实体）
 # 各复制一份进 Contents/Frameworks，两个文件同时加载会报 ObjC 类重复、
@@ -68,6 +68,6 @@ codesign --force --deep --sign - "$APP"
 codesign --verify --deep "$APP" && echo "sign OK"
 
 echo "[selftest] $APP"
-"$APP/Contents/MacOS/MaidongKTV-Mac-v1.5.4-mac1" --selftest
+"$APP/Contents/MacOS/MaidongKTV-Mac-v1.0" --selftest
 echo "SELFTEST exit: $?"
 echo "Log: ~/Library/Application Support/MaidongKTVWin/logs/selftest.log"

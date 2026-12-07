@@ -40,7 +40,8 @@
 
 ## 📝 更新记录
 
-**v1.5.4-mac1**：macOS 版（Apple Silicon，M4 实测）。数据目录改为
+**v1.0（macOS 版）**：macOS 版（Apple Silicon，M4 实测），独立编号从 v1.0 起
+（功能与 Windows v1.5.4 对齐）。数据目录改为
 `~/Library/Application Support/MaidongKTVWin`，歌曲缓存默认
 `~/Movies/MaidongKTV`；mpv 用 Homebrew 的 libmpv（`brew install mpv`），
 用 `build_mac.sh` 打 `.app`（onedir）。macOS 专属修复：mpv 的 Cocoa
@@ -122,7 +123,7 @@ vulkan-1.dll、msvcp140.dll、msvcp140_1.dll（见 `build_exe.bat` 顶部说明�
 
 需要 Homebrew：`brew install python@3.11 mpv`，然后在 Mac 本机运行
 `build_mac.sh`（建 venv、装依赖、PyInstaller 打 `.app`、去重 libmpv、
-重签名、自测）。产物 `dist/MaidongKTV-Mac-v1.5.4-mac1.app`，拷到
+重签名、自测）。产物 `dist/MaidongKTV-Mac-v1.0.app`，拷到
 `/Applications` 即可从启动台打开。首次启动自动下载曲库，数据在
 `~/Library/Application Support/MaidongKTVWin`。
 
