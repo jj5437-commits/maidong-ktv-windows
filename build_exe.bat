@@ -3,7 +3,7 @@ REM MaidongKTV Windows build script. Pure ASCII + CRLF required (GBK console).
 REM Run from the source folder that contains maidong_win.py and mpv-2.dll / libmpv-2.dll.
 REM Optional: icon.ico / icon.png in this folder are embedded when present;
 REM the build still works without them (icon files are not in the GitHub repo).
-REM v1.5.2: mpv-2.dll (shinchiro mingw/UCRT build, mpv v0.42.0) does NOT need
+REM v1.5.3: mpv-2.dll (shinchiro mingw/UCRT build, mpv v0.42.0) does NOT need
 REM the MSVC runtime, but it directly imports vulkan-1.dll, which is NOT a
 REM Windows system DLL (it comes with the GPU driver / Vulkan Runtime). On a
 REM clean Windows or stripped school image without it, the loader fails to
@@ -66,11 +66,11 @@ if exist icon.png set ICONARGS=%ICONARGS% --add-data "icon.png;."
 if not exist icon.ico echo NOTE: icon.ico not found, building without EXE icon.
 
 echo [3/4] Building EXE with PyInstaller (onefile, runtime-tmpdir under ProgramData)...
-python -m PyInstaller --noconfirm --onefile --windowed --name MaidongKTV-Win-v1.5.2 --runtime-tmpdir C:\ProgramData\MaidongKTVWin --add-binary mpv-2.dll;. %DLLBINARGS% --add-data LICENSE.txt;. %ICONARGS% --hidden-import mpv maidong_win.py
+python -m PyInstaller --noconfirm --onefile --windowed --name MaidongKTV-Win-v1.5.3 --runtime-tmpdir C:\ProgramData\MaidongKTVWin --add-binary mpv-2.dll;. %DLLBINARGS% --add-data LICENSE.txt;. %ICONARGS% --hidden-import mpv maidong_win.py
 if errorlevel 1 goto :fail
 
 echo [4/4] Running selftest...
-dist\MaidongKTV-Win-v1.5.2.exe --selftest
+dist\MaidongKTV-Win-v1.5.3.exe --selftest
 echo Selftest exit code: %ERRORLEVEL%
 echo Log: %LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log
 goto :eof

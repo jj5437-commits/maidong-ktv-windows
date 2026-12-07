@@ -727,8 +727,11 @@ class SongTable(QTableWidget):
         self.setEditTriggers(QTableWidget.NoEditTriggers)
         self.setAlternatingRowColors(True)
         self.setShowGrid(False)
-        self.verticalHeader().setDefaultSectionSize(42)
-        self.verticalHeader().setFixedWidth(44)
+        # v1.5.3：行高 42->34——4K 屏 300% 缩放（逻辑 1280x720）下
+        # 42px 行高 + 各区固定开销会把列表区挤到只剩 1 行（2026-12-07
+        # 大屏实测复现）。34px 在 300% 下仍有约 100 设备像素高，可读性不受影响。
+        self.verticalHeader().setDefaultSectionSize(34)
+        self.verticalHeader().setFixedWidth(36)
         hh = self.horizontalHeader()
         hh.setStretchLastSection(False)
         from PySide6.QtWidgets import QHeaderView
@@ -804,22 +807,22 @@ class MainWindow(QMainWindow):
             "QFrame#headerBar { background:#1b1e2b; border:1px solid #2c3049; border-radius:10px; }"
             "QFrame#sidePanel { background:#151824; border:1px solid #2c3049; border-radius:10px; }"
             "QPushButton { background:#252a3f; color:#f5f6fa; border:1px solid #3d4364;"
-            " border-radius:9px; padding:9px 18px; font-size:15px; min-height:22px; }"
+            " border-radius:9px; padding:6px 14px; font-size:15px; min-height:20px; }"
             "QPushButton:hover { background:#323a58; border-color:#e6b800; }"
             "QPushButton:pressed { background:#e6b800; color:#14161c; font-weight:bold; }"
             "QPushButton:disabled { background:#1a1d29; color:#6b7186; border-color:#2c3049; }"
             "QLineEdit, QComboBox, QSpinBox { background:#171a26; color:#f5f6fa;"
-            " border:1px solid #3d4364; border-radius:8px; padding:8px 10px; font-size:15px; }"
+            " border:1px solid #3d4364; border-radius:8px; padding:5px 10px; font-size:14px; }"
             "QLineEdit:focus, QComboBox:focus { border-color:#e6b800; }"
             "QTableWidget, QListWidget { background:#141724; color:#eef0f6;"
-            " border:1px solid #2c3049; border-radius:8px; font-size:16px;"
+            " border:1px solid #2c3049; border-radius:8px; font-size:15px;"
             " alternate-background-color:#1a1e2e; outline:none; }"
-            "QTableWidget::item, QListWidget::item { padding:8px 10px; border:none; }"
+            "QTableWidget::item, QListWidget::item { padding:4px 10px; border:none; }"
             "QTableWidget::item:selected, QListWidget::item:selected { background:#e6b800; color:#14161c; font-weight:bold; }"
             "QHeaderView::section { background:#20243a; color:#ffd94d; border:none;"
-            " border-bottom:2px solid #e6b800; padding:10px; font-size:15px; font-weight:bold; }"
+            " border-bottom:2px solid #e6b800; padding:6px; font-size:14px; font-weight:bold; }"
             "QTabWidget::pane { border:1px solid #2c3049; border-radius:8px; background:#12141f; }"
-            "QTabBar::tab { background:#1c2033; color:#c9cede; padding:11px 26px; font-size:16px;"
+            "QTabBar::tab { background:#1c2033; color:#c9cede; padding:7px 20px; font-size:15px;"
             " border:1px solid #2c3049; border-bottom:none;"
             " border-top-left-radius:9px; border-top-right-radius:9px; margin-right:4px; }"
             "QTabBar::tab:hover { background:#262c47; color:#ffffff; }"
@@ -845,8 +848,9 @@ class MainWindow(QMainWindow):
         )
         central = QWidget()
         root = QVBoxLayout(central)
-        root.setContentsMargins(12, 12, 12, 10)
-        root.setSpacing(10)
+        # v1.5.3：收紧边距/间距，给列表区省出纵向空间
+        root.setContentsMargins(8, 8, 8, 6)
+        root.setSpacing(8)
 
         # 顶部信息条（模仿电视版：当前 / 下一首）
         from PySide6.QtWidgets import QFrame
@@ -854,9 +858,9 @@ class MainWindow(QMainWindow):
         header_bar = QFrame()
         header_bar.setObjectName("headerBar")
         hlay = QHBoxLayout(header_bar)
-        hlay.setContentsMargins(16, 10, 16, 10)
+        hlay.setContentsMargins(16, 6, 16, 6)
         self.header_label = QLabel("麦动KTV")
-        self.header_label.setStyleSheet("font-size:19px; font-weight:bold; color:#ffffff;")
+        self.header_label.setStyleSheet("font-size:18px; font-weight:bold; color:#ffffff;")
         hlay.addWidget(self.header_label)
         self.header_bar = header_bar
         root.addWidget(header_bar)
@@ -864,7 +868,9 @@ class MainWindow(QMainWindow):
         # 上半区：视频（左） + 右侧面板（歌词 + 已点列表）
         self.top_splitter = QSplitter(Qt.Horizontal)
         self.video_widget = QWidget()
-        self.video_widget.setMinimumSize(480, 270)
+        # v1.5.3：最小高度 270->180——小逻辑高度窗口下，视频最小高度会
+        # 把主分隔条的上半区顶死，列表区拿不到空间（300% 缩放复现）。
+        self.video_widget.setMinimumSize(480, 180)
         self.video_widget.setStyleSheet("background:#000;")
         self.video_widget.setAttribute(Qt.WA_DontCreateNativeAncestors)
         self.video_widget.installEventFilter(self)
@@ -875,40 +881,43 @@ class MainWindow(QMainWindow):
         side_widget = _QFrame()
         side_widget.setObjectName("sidePanel")
         side = QVBoxLayout(side_widget)
-        side.setContentsMargins(14, 12, 14, 12)
-        side.setSpacing(8)
+        side.setContentsMargins(10, 8, 10, 8)
+        side.setSpacing(6)
         self.now_label = QLabel("未播放")
-        self.now_label.setStyleSheet("font-size:18px;font-weight:bold;color:#ffd94d;")
+        self.now_label.setStyleSheet("font-size:17px;font-weight:bold;color:#ffd94d;")
         self.now_label.setWordWrap(True)
         side.addWidget(self.now_label)
         self.lyric_cur = QLabel("暂无歌词")
-        self.lyric_cur.setStyleSheet("font-size:23px;font-weight:bold;color:#ffffff;")
+        self.lyric_cur.setStyleSheet("font-size:20px;font-weight:bold;color:#ffffff;")
         self.lyric_cur.setAlignment(Qt.AlignCenter)
         self.lyric_cur.setWordWrap(True)
         self.lyric_next = QLabel("")
-        self.lyric_next.setStyleSheet("font-size:16px;color:#9aa1b8;")
+        self.lyric_next.setStyleSheet("font-size:15px;color:#9aa1b8;")
         self.lyric_next.setAlignment(Qt.AlignCenter)
         self.lyric_next.setWordWrap(True)
         side.addWidget(self.lyric_cur)
         side.addWidget(self.lyric_next)
+        # v1.5.3：标题与置顶/删除/清空并成一行，省出右侧面板约一行高度，
+        # 降低上半区最小高度，列表区才能分到空间。
+        qtitle_row = QHBoxLayout()
         self.queue_title = QLabel("已点列表")
-        self.queue_title.setStyleSheet("font-size:16px;font-weight:bold;color:#ffd94d;")
-        side.addWidget(self.queue_title)
-        self.queue_list = QListWidget()
-        self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.queue_list.setTextElideMode(Qt.ElideRight)
-        side.addWidget(self.queue_list, 1)
-        qrow = QHBoxLayout()
+        self.queue_title.setStyleSheet("font-size:15px;font-weight:bold;color:#ffd94d;")
+        qtitle_row.addWidget(self.queue_title)
+        qtitle_row.addStretch(1)
         b_top = QPushButton("置顶")
         b_top.clicked.connect(self._queue_top)
         b_del = QPushButton("删除")
         b_del.clicked.connect(self._queue_del)
         b_clear = QPushButton("清空")
         b_clear.clicked.connect(lambda: self.controller.clear_queue())
-        qrow.addWidget(b_top)
-        qrow.addWidget(b_del)
-        qrow.addWidget(b_clear)
-        side.addLayout(qrow)
+        qtitle_row.addWidget(b_top)
+        qtitle_row.addWidget(b_del)
+        qtitle_row.addWidget(b_clear)
+        side.addLayout(qtitle_row)
+        self.queue_list = QListWidget()
+        self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.queue_list.setTextElideMode(Qt.ElideRight)
+        side.addWidget(self.queue_list, 1)
         self.top_splitter.addWidget(side_widget)
         self.top_splitter.setStretchFactor(0, 3)
         self.top_splitter.setStretchFactor(1, 1)
@@ -942,7 +951,7 @@ class MainWindow(QMainWindow):
         self.progress.sliderReleased.connect(self._seek_released)
         ctrl.addWidget(self.progress, 1)
         self.time_label = QLabel("00:00 / 00:00")
-        self.time_label.setStyleSheet("font-size:16px;font-weight:bold;color:#ffd94d;")
+        self.time_label.setStyleSheet("font-size:15px;font-weight:bold;color:#ffd94d;")
         ctrl.addWidget(self.time_label)
         ctrl.addWidget(QLabel("音量"))
         self.volume_slider = QSlider(Qt.Horizontal)
@@ -964,8 +973,14 @@ class MainWindow(QMainWindow):
         self.main_splitter = QSplitter(Qt.Vertical)
         self.main_splitter.addWidget(self.top_splitter)
         self.main_splitter.addWidget(self.tabs)
-        self.main_splitter.setStretchFactor(0, 3)
-        self.main_splitter.setStretchFactor(1, 2)
+        # v1.5.3：视频:列表 3:2 -> 2:3——列表区多分空间，大屏上才能
+        # 一屏看到多首歌；视频区仍有足够高度（小窗口时由最小高度兜底）。
+        self.main_splitter.setStretchFactor(0, 2)
+        self.main_splitter.setStretchFactor(1, 3)
+        # 窗口够高时初始按 视频40%:列表60% 分（MV 不至于太小）；
+        # 矮窗口（300% 缩放 720 高）不强制，上半区保持最小高度、
+        # 列表拿剩余空间，否则 6 行会掉回 5 行。用户可随时拖动分隔条。
+        QTimer.singleShot(0, self._apply_initial_split)
         root.addWidget(self.main_splitter, 1)
         root.addWidget(self.ctrl_widget)
 
@@ -974,6 +989,14 @@ class MainWindow(QMainWindow):
         root.addWidget(self.dl_progress)
         self.setCentralWidget(central)
         self.statusBar().showMessage("就绪")
+
+    def _apply_initial_split(self):
+        try:
+            h = self.main_splitter.height()
+            if h >= 800:
+                self.main_splitter.setSizes([int(h * 0.4), h - int(h * 0.4)])
+        except Exception:
+            pass
 
     def _song_tab_common(self, table):
         box = QVBoxLayout()
