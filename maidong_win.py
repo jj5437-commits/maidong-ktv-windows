@@ -1220,7 +1220,21 @@ class MainWindow(QMainWindow):
             log("[player] mpv created")
         except Exception as e:
             log(f"[player] mpv create failed {type(e).__name__}: {e}")
-            QMessageBox.critical(self, "播放器初始化失败", f"mpv 播放器初始化失败：{e}\n请查看日志：{LOG_PATH}")
+            # v1.5.2：mpv-2.dll 是 shinchiro mingw/UCRT 构建，不依赖 VC++ 运行库；
+            # 实测唯一非系统直接导入是 vulkan-1.dll（显卡驱动/Vulkan Runtime
+            # 提供），干净 Windows 或精简学校镜像上缺失会导致加载失败；仍失败
+            # 时给用户明确指引而非只贴 ctypes 原文。
+            _err_txt = str(e)
+            _hint = ""
+            if any(k in _err_txt for k in ("mpv-2.dll", "vulkan", "vcruntime", "msvcp", "concrt", "could not load")):
+                _hint = (
+                    "\n\n可能原因：本机缺少 mpv 播放器所需的系统组件"
+                    "（Vulkan 加载器 vulkan-1.dll，或 Microsoft Visual C++ 运行库）。"
+                    "\n请先更新显卡驱动；仍不行再安装官方运行库后重试：\n"
+                    "https://aka.ms/vs/17/release/vc_redist.x64.exe\n"
+                    "（Microsoft Visual C++ Redistributable，x64）"
+                )
+            QMessageBox.critical(self, "播放器初始化失败", f"mpv 播放器初始化失败：{e}{_hint}\n请查看日志：{LOG_PATH}")
             return
         if not os.path.exists(os.path.join(DATA_DIR, "muse.db")):
             ret = QMessageBox.question(
