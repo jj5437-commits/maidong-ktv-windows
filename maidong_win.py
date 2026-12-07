@@ -388,6 +388,12 @@ class Controller(QObject):
                 self.catalog_progress.emit(pct, detail or "")
 
             _path, version = self.catalog.download_and_install(on_progress=prog)
+            # v1.5.4：新库装好就地建查询索引（一次，失败也不影响使用）
+            try:
+                prog(97, "正在建立查询索引")
+            except Exception:
+                pass
+            self.db.ensure_perf_indexes()
             self.db.close()
             self.db.open()
             self.catalog_done.emit(True, f"曲库已更新（版本 {version}，共 {self.db.song_count()} 首）")
@@ -1271,6 +1277,9 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("未下载曲库，可在「设置」里检查更新下载")
         else:
             self.controller.db.open()
+            # v1.5.4：旧库（同步换库前就已存在的那份）也需要补一次查询索引，
+            # 后台建，不堵界面；建好后写标记，下次启动跳过。
+            threading.Thread(target=self.controller.db.ensure_perf_indexes, daemon=True).start()
             self._refresh_db_label()
             self._load_hot(0)
             self._load_languages()
