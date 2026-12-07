@@ -13,7 +13,43 @@ import sys
 import threading
 import time
 
-# ── PyInstaller 冻结时让 mpv-2.dll 可被找到（必须在 import mpv 前） ──
+# ── PyInstaller 冻结时让 mpv 可被找到（必须在 import mpv 前） ──
+# Windows：mpv-2.dll 在 _MEIPASS 根目录，加进 PATH / DLL 目录。
+# macOS：libmpv.2.dylib 由 --add-binary 打进包内（.app 的 Contents/MacOS
+# 或 Contents/Frameworks），python-mpv 靠 ctypes.util.find_library 找它，
+# 需先把所在目录写进 DYLD_LIBRARY_PATH 并预加载一次；开发态（未冻结）
+# 则用 brew 的 /opt/homebrew/opt/mpv/lib。找不到也不在这里报错，
+# 留给 Player 初始化时报（带平台指引）。
+_IS_DARWIN = sys.platform == "darwin"
+_MAC_BUILD = "-mac1" if _IS_DARWIN else ""
+
+
+def _preload_libmpv(base):
+    import ctypes
+
+    _cands = [os.path.join(base, "libmpv.2.dylib")]
+    if _IS_DARWIN:
+        _cands += [
+            os.path.join(base, "Contents", "Frameworks", "libmpv.2.dylib"),
+            os.path.join(base, "Contents", "Resources", "libmpv.2.dylib"),
+            "/opt/homebrew/opt/mpv/lib/libmpv.2.dylib",
+            "/opt/homebrew/lib/libmpv.2.dylib",
+            "/usr/local/opt/mpv/lib/libmpv.2.dylib",
+        ]
+    for _p in _cands:
+        if os.path.exists(_p):
+            _d = os.path.dirname(_p)
+            _old = os.environ.get("DYLD_LIBRARY_PATH", "")
+            if _d not in _old.split(os.pathsep):
+                os.environ["DYLD_LIBRARY_PATH"] = _d + (os.pathsep + _old if _old else "")
+            try:
+                ctypes.CDLL(_p, mode=ctypes.RTLD_GLOBAL)
+            except OSError:
+                pass
+            return _p
+    return None
+
+
 if getattr(sys, "frozen", False):
     _BASE = sys._MEIPASS  # noqa: SLF001
     os.environ["PATH"] = _BASE + os.pathsep + os.environ.get("PATH", "")
@@ -22,19 +58,26 @@ if getattr(sys, "frozen", False):
             os.add_dll_directory(_BASE)
         except OSError:
             pass
+    if _IS_DARWIN:
+        _preload_libmpv(_BASE)
 else:
     _BASE = os.path.dirname(os.path.abspath(__file__))
+    if _IS_DARWIN:
+        _preload_libmpv(_BASE)
 
 sys.path.insert(0, _BASE)
 
 import maidong_core as core
 
-APP_TITLE = "麦动KTV Windows版"
-VERSION = core.APP_VERSION
+APP_TITLE = "麦动KTV macOS版" if _IS_DARWIN else "麦动KTV Windows版"
+VERSION = core.APP_VERSION + _MAC_BUILD
 
 
 def data_dir():
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    if _IS_DARWIN:
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     d = os.path.join(base, "MaidongKTVWin")
     os.makedirs(d, exist_ok=True)
     os.makedirs(os.path.join(d, "logs"), exist_ok=True)
@@ -63,8 +106,14 @@ def log(msg):
 
 
 def load_config():
+    # macOS 默认缓存目录：~/Movies/MaidongKTV（Windows：数据目录下 cloud-song）
+    _default_cache = (
+        os.path.join(os.path.expanduser("~"), "Movies", "MaidongKTV")
+        if _IS_DARWIN
+        else os.path.join(DATA_DIR, "cloud-song")
+    )
     cfg = {
-        "cache_dir": os.path.join(DATA_DIR, "cloud-song"),
+        "cache_dir": _default_cache,
         "resolution": "720",
         "channel_mode": "自动",  # 自动/左伴右原/右伴左原/立体声
         "music_volume": 85,
@@ -493,11 +542,18 @@ class Player:
             keep_open=False,
             log_handler=_mpv_log,
         )
-        _attempts = [
-            {"hwdec": "no", "gpu_api": "d3d11"},
-            {"hwdec": "no"},
-            {"hwdec": "auto-copy-safe"},
-        ]
+        # macOS 没有 d3d11：gpu-api 走默认（auto），只分软解/自动拷贝两档。
+        if _IS_DARWIN:
+            _attempts = [
+                {"hwdec": "no"},
+                {"hwdec": "auto-copy-safe"},
+            ]
+        else:
+            _attempts = [
+                {"hwdec": "no", "gpu_api": "d3d11"},
+                {"hwdec": "no"},
+                {"hwdec": "auto-copy-safe"},
+            ]
         self.mpv = None
         _last_err = None
         for _extra in _attempts:
@@ -511,6 +567,51 @@ class Player:
         if self.mpv is None:
             raise RuntimeError(f"mpv 创建失败：{_last_err}")
         self.mpv.volume_max = 100
+        # macOS 属性观察者缓存（v1.5.4-mac1）：vo=gpu 的 Cocoa 输出在（重）建
+        # 视频链时核心线程等主线程（mp_rendezvous），此时主线程再调同步的
+        # mpv_get_property 会死锁（_on_tick 每 250ms 读 time-pos，2026-12-07
+        # 冒烟实测卡死于此，sample 见 vo_create → mp_rendezvous）。
+        # 故 macOS 上高频属性改走异步观察者缓存，UI 只读缓存；写操作改走
+        # 异步 mpv.command。Windows 保持原样（d3d11 路径无此问题）。
+        self._obs_cache = {}
+        # macOS：所有 mpv 调用走专用线程（v1.5.4-mac1 续）：vo=gpu 的 Cocoa
+        # 输出在创建/重配置视频链时，VO 线程 dispatch_sync 等主线程跑
+        # runloop（mac_vk_init / mac_vk_reconfig → MacCommon），核心线程
+        # 在 vo_create/vo_reconfig 等 VO 线程；此时主线程再调任何 mpv API
+        # （连异步 command 也会在 dispatch lock 上等）就永久死锁。实测冒
+        # 烟两次卡死于此（一次 VO 创建、一次重配置）。修法：主线程只读观察
+        # 者缓存，所有 mpv 调用发往专用线程执行；工作线程阻塞无害，主线程
+        # 保持空闲跑 runloop，死锁链就断了。Windows 直接执行（d3d11 无此问题）。
+        self._cmd_queue = None
+        if _IS_DARWIN:
+            import queue as _queue
+
+            self._cmd_queue = _queue.Queue()
+            threading.Thread(target=self._cmd_loop, name="mpv-cmd", daemon=True).start()
+            for _name in (
+                "time-pos", "duration", "percent-pos", "pause", "path",
+                "track-list", "frame-drop-count", "decoder-frame-drop-count",
+                "vo-delayed-frame-count", "avsync", "audio-speed-correction",
+                "hwdec-current",
+            ):
+                try:
+                    self.mpv.observe_property(_name, self._on_obs_property)
+                except Exception as e:  # noqa: BLE001
+                    log(f"[player] observe {_name} failed {type(e).__name__}: {e}")
+            # 种子值：注册后直接读一次填缓存（此时未加载文件、无 VO、无死锁
+            # 风险），避免 stats 等在首个变化通知到达前读到 -1/空值。
+            for _name in (
+                "time-pos", "duration", "percent-pos", "pause", "path",
+                "track-list", "frame-drop-count", "decoder-frame-drop-count",
+                "vo-delayed-frame-count", "avsync", "audio-speed-correction",
+                "hwdec-current",
+            ):
+                try:
+                    _v = getattr(self.mpv, _name.replace("-", "_"), None)
+                    if _v is not None:
+                        self._obs_cache[_name] = _v
+                except Exception:
+                    pass
         self._expect_stop = False  # 主动 load/stop 触发的 end-file 不算自然播完
 
         @self.mpv.event_callback("end-file")
@@ -540,31 +641,71 @@ class Player:
             self._expect_stop = False
             on_file_loaded()
 
+    def _on_obs_property(self, name, value):
+        # python-mpv 事件线程回调：只写普通属性（GIL 下赋值是原子的），
+        # 绝不在此调 mpv 属性或 Qt。
+        self._obs_cache[name] = value
+
+    def _cmd_loop(self):
+        while True:
+            fn = self._cmd_queue.get()
+            if fn is None:
+                return
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001
+                log(f"[player] mpv cmd failed {type(e).__name__}: {e}")
+
+    def _mpv_call(self, fn):
+        """macOS：mpv 调用发往专用线程（见上）；Windows 直接执行。"""
+        if _IS_DARWIN:
+            self._cmd_queue.put(fn)
+        else:
+            fn()
+
     # ── 基本控制 ──
     def load(self, path):
         # v1.3：仅当已有文件在播时，load 才会为旧文件发出 end-file(stop)，
         # 这时才需要吞掉它；无文件时置位会误吞新文件的自然播完（连播 bug）。
-        try:
-            self._expect_stop = self.mpv.path is not None
-        except Exception:
-            self._expect_stop = False
-        self.mpv.play(path)
+        if _IS_DARWIN:
+            self._expect_stop = self._obs_cache.get("path") is not None
+            self._mpv_call(lambda: self.mpv.play(path))
+        else:
+            try:
+                self._expect_stop = self.mpv.path is not None
+            except Exception:
+                self._expect_stop = False
+            self.mpv.play(path)
 
     def stop(self):
         self._expect_stop = True
         try:
-            self.mpv.stop()
+            self._mpv_call(lambda: self.mpv.stop())
         except Exception:
             pass
 
     def toggle_pause(self):
-        self.mpv.pause = not self.mpv.pause
+        if _IS_DARWIN:
+            try:
+                self._mpv_call(lambda: self.mpv.command("cycle", "pause"))
+            except Exception:
+                pass
+        else:
+            self.mpv.pause = not self.mpv.pause
 
     def set_pause(self, paused):
-        self.mpv.pause = bool(paused)
+        if _IS_DARWIN:
+            try:
+                self._mpv_call(lambda: self.mpv.command("set", "pause", "yes" if paused else "no"))
+            except Exception:
+                pass
+        else:
+            self.mpv.pause = bool(paused)
 
     @property
     def paused(self):
+        if _IS_DARWIN:
+            return bool(self._obs_cache.get("pause", True))
         try:
             return bool(self.mpv.pause)
         except Exception:
@@ -572,6 +713,9 @@ class Player:
 
     @property
     def playing(self):
+        if _IS_DARWIN:
+            return (not bool(self._obs_cache.get("pause", True))
+                    and self._obs_cache.get("path") is not None)
         try:
             return not bool(self.mpv.pause) and self.mpv.path is not None
         except Exception:
@@ -579,7 +723,10 @@ class Player:
 
     def seek(self, seconds):
         try:
-            self.mpv.time_pos = float(seconds)
+            if _IS_DARWIN:
+                self._mpv_call(lambda: self.mpv.command("seek", float(seconds), "absolute"))
+            else:
+                self.mpv.time_pos = float(seconds)
         except Exception:
             pass
 
@@ -589,6 +736,11 @@ class Player:
 
     @property
     def time_pos(self):
+        if _IS_DARWIN:
+            try:
+                return float(self._obs_cache.get("time-pos") or 0)
+            except (TypeError, ValueError):
+                return 0.0
         try:
             return float(self.mpv.time_pos or 0)
         except Exception:
@@ -596,6 +748,11 @@ class Player:
 
     @property
     def duration(self):
+        if _IS_DARWIN:
+            try:
+                return float(self._obs_cache.get("duration") or 0)
+            except (TypeError, ValueError):
+                return 0.0
         try:
             return float(self.mpv.duration or 0)
         except Exception:
@@ -604,6 +761,12 @@ class Player:
     @property
     def percent_pos(self):
         """mpv 内部按 PTS 计算的播放百分比（0-100），与 seek 百分比同源。"""
+        if _IS_DARWIN:
+            v = self._obs_cache.get("percent-pos")
+            try:
+                return float(v) if v is not None else None
+            except (TypeError, ValueError):
+                return None
         try:
             v = self.mpv.percent_pos
             return float(v) if v is not None else None
@@ -618,14 +781,18 @@ class Player:
 
     def set_volume(self, volume_0_100):
         try:
-            self.mpv.volume = max(0, min(100, int(volume_0_100)))
+            if _IS_DARWIN:
+                _v = max(0, min(100, int(volume_0_100)))
+                self._mpv_call(lambda: self.mpv.command("set", "volume", _v))
+            else:
+                self.mpv.volume = max(0, min(100, int(volume_0_100)))
         except Exception:
             pass
 
     def terminate(self):
         self._expect_stop = True
         try:
-            self.mpv.terminate()
+            self._mpv_call(lambda: self.mpv.terminate())
         except Exception:
             pass
 
@@ -637,6 +804,26 @@ class Player:
         avsync / hwdec_current 可用；mistimed_frame_count 恒为 None、
         video_pts/delayed_frame_count 不存在（v1.1 误用，v1.2 已改）。
         """
+        if _IS_DARWIN:
+            # macOS：同步读属性会撞 VO 创建期的死锁，读观察者缓存。
+            c = self._obs_cache
+
+            def cprop(name, default=-1):
+                v = c.get(name)
+                return default if v is None else v
+
+            avsync = cprop("avsync", None)
+            asc = cprop("audio-speed-correction", None)
+            return {
+                "drops": cprop("frame-drop-count"),
+                "dec_drops": cprop("decoder-frame-drop-count"),
+                "delayed": cprop("vo-delayed-frame-count"),
+                "avsync": float(avsync) if isinstance(avsync, (int, float)) else 0.0,
+                "asc": float(asc) if isinstance(asc, (int, float)) else 1.0,
+                "hwdec": cprop("hwdec-current", "?"),
+                "mpv_err": self._mpv_err_count,
+            }
+
         def prop(name, default=-1):
             try:
                 v = getattr(self.mpv, name)
@@ -662,18 +849,26 @@ class Player:
         cfg = self.controller.cfg
         original = bool(cfg.get("vocal_original", True))
         mode = cfg.get("channel_mode", "自动")
-        try:
-            tracks = self.mpv.track_list or []
-        except Exception:
-            tracks = []
+        if _IS_DARWIN:
+            tracks = list(self._obs_cache.get("track-list") or [])
+        else:
+            try:
+                tracks = self.mpv.track_list or []
+            except Exception:
+                tracks = []
         audio_tracks = [t for t in tracks if t.get("type") == "audio"]
 
         if mode == "自动" and len(audio_tracks) >= 2:
             # 与安卓版 selectAudioTrack 一致：第 1 条音轨=原唱，第 2 条=伴唱
             target = audio_tracks[0] if original else audio_tracks[1]
             try:
-                self.mpv.aid = target.get("id")
-                self.mpv.af = ""
+                if _IS_DARWIN:
+                    _aid = target.get("id")
+                    self._mpv_call(lambda: self.mpv.command("set", "aid", _aid))
+                    self._mpv_call(lambda: self.mpv.command("set", "af", ""))
+                else:
+                    self.mpv.aid = target.get("id")
+                    self.mpv.af = ""
                 log(f"[player] vocal by track original={original} aid={target.get('id')}")
                 return
             except Exception as e:
@@ -695,7 +890,10 @@ class Player:
             else:
                 pan = ""
         try:
-            self.mpv.af = pan
+            if _IS_DARWIN:
+                self._mpv_call(lambda: self.mpv.command("set", "af", pan))
+            else:
+                self.mpv.af = pan
             log(f"[player] vocal by channel original={original} pan={pan or 'stereo'}")
         except Exception as e:
             log(f"[player] channel switch failed {type(e).__name__}: {e}")
@@ -1255,7 +1453,15 @@ class MainWindow(QMainWindow):
             # 时给用户明确指引而非只贴 ctypes 原文。
             _err_txt = str(e)
             _hint = ""
-            if any(k in _err_txt for k in ("mpv-2.dll", "vulkan", "vcruntime", "msvcp", "concrt", "could not load")):
+            if _IS_DARWIN and any(
+                k in _err_txt
+                for k in ("libmpv", "could not load", "find_library", "mpv")
+            ):
+                _hint = (
+                    "\n\n可能原因：本机缺少 mpv 播放器库 libmpv.2.dylib。"
+                    "\n请在终端安装后重试：brew install mpv"
+                )
+            elif any(k in _err_txt for k in ("mpv-2.dll", "vulkan", "vcruntime", "msvcp", "concrt", "could not load")):
                 _hint = (
                     "\n\n可能原因：本机缺少 mpv 播放器所需的系统组件"
                     "（Vulkan 加载器 vulkan-1.dll，或 Microsoft Visual C++ 运行库）。"

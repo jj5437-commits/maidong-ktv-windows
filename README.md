@@ -40,6 +40,17 @@
 
 ## 📝 更新记录
 
+**v1.5.4-mac1**：macOS 版（Apple Silicon，M4 实测）。数据目录改为
+`~/Library/Application Support/MaidongKTVWin`，歌曲缓存默认
+`~/Movies/MaidongKTV`；mpv 用 Homebrew 的 libmpv（`brew install mpv`），
+用 `build_mac.sh` 打 `.app`（onedir）。macOS 专属修复：mpv 的 Cocoa
+视频输出在创建/重配置视频链时，VO 线程 `dispatch_sync` 等主线程跑
+runloop，而核心线程等 VO 线程，此时主线程再调任何 mpv API 会永久死
+锁——改为主线程只读属性观察者缓存，所有 mpv 调用走专用线程执行；
+另修冻结包内 libmpv 符号链接重复导致的 ObjC 类重复、构建后重签名。
+GUI 冒烟全过：搜歌、点歌播放、切原唱/伴唱、全屏、自动连播、关窗重开
+续播（`smoke_test.py`，`SMOKE PASS`）。
+
 **v1.5.4**：搜歌与翻页提速。根因：歌手模式搜索用 EXISTS 关联子查询逐首歌
 查歌手（serpro 实测 14 秒/页），某歌手歌曲同理（5.3 秒/页），歌手列表逐行
 COUNT（首屏约 1 秒、翻到 50 页 7.6 秒），且每次翻页都重算一次 COUNT（歌名
@@ -105,6 +116,15 @@ vulkan-1.dll、msvcp140.dll、msvcp140_1.dll（见 `build_exe.bat` 顶部说明�
 - `maidong_win.py` — 界面 / 播放 / 状态持久化 / 自测
 - `smoke_test.py` — GUI 冒烟测试
 - `test_core.py` — 核心逻辑测试
+- `build_mac.sh` — macOS 构建脚本（见下）
+
+## 🍎 从源码构建（macOS，Apple Silicon）
+
+需要 Homebrew：`brew install python@3.11 mpv`，然后在 Mac 本机运行
+`build_mac.sh`（建 venv、装依赖、PyInstaller 打 `.app`、去重 libmpv、
+重签名、自测）。产物 `dist/MaidongKTV-Mac-v1.5.4-mac1.app`，拷到
+`/Applications` 即可从启动台打开。首次启动自动下载曲库，数据在
+`~/Library/Application Support/MaidongKTVWin`。
 
 ## 🙏 致谢与许可证
 
