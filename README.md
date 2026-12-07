@@ -1,18 +1,18 @@
 <div align="center">
 
-# 🎤 麦动KTV Windows版
+# 🎤 麦动KTV 桌面版
 
-**同云端曲库（71 万首）的 Windows 点歌播放器，双击 EXE 就能唱**
+**同云端曲库（71 万首）的桌面点歌播放器，Windows / macOS 双平台**
 
 [![Release](https://img.shields.io/github/v/release/jj5437-commits/maidong-ktv-windows?label=最新版)](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest)
 [![下载](https://img.shields.io/github/downloads/jj5437-commits/maidong-ktv-windows/total?label=下载量)](https://github.com/jj5437-commits/maidong-ktv-windows/releases)
 
-[⬇️ 下载 EXE](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest) · [原项目（安卓电视版）](https://github.com/ktv668899/maidong-ktv)
+[⬇️ 下载 Windows 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest) · [⬇️ 下载 macOS 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest) · [原项目（安卓电视版）](https://github.com/ktv668899/maidong-ktv)
 
 </div>
 
-安卓开源版「麦动KTV」的 Windows 衍生版：同一套云端曲库、同一套歌曲源，
-在电脑上搜歌、点歌、切原唱/伴唱，和电视版体验一致。
+安卓开源版「麦动KTV」的桌面衍生版：同一套云端曲库、同一套歌曲源，
+在 Windows 与 macOS 电脑上搜歌、点歌、切原唱/伴唱，和电视版体验一致。
 **个人非商用，免费开源。**
 
 ## ✨ 功能
@@ -27,6 +27,8 @@
 
 ## 🚀 使用
 
+### Windows
+
 1. 到 [Releases](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest) 下载 `麦动KTV-Windows版-v1.5.4.exe`
 2. 双击运行。首次启动会提示下载曲库（约 430MB，解压后约 1GB，
    存 `%LOCALAPPDATA%\MaidongKTVWin\`）
@@ -34,6 +36,15 @@
 
 > 歌曲缓存默认在 `%LOCALAPPDATA%\MaidongKTVWin\cloud-song\`，设置里可改目录。
 > 自测：`麦动KTV-Windows版-v1.5.4.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
+
+### macOS（Apple Silicon）
+
+1. 到 [Releases](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest) 下载 `MaidongKTV-Mac-v1.0.zip`，解压后把 `MaidongKTV-Mac-v1.0.app` 拖到“应用程序”
+2. 双击运行。首次启动会提示下载曲库（约 430MB，解压后约 1GB，
+   存 `~/Library/Application Support/MaidongKTVWin/`）
+3. 搜歌 → 点歌 → 开唱
+
+> 歌曲缓存默认在 `~/Movies/MaidongKTV/`，设置里可改目录。
 
 > ⚠️ 歌曲源有按出口 IP 的试用窗口风控，取址失败时程序会明确提示，稍后再试即可；
 > 源站协议变更时需更新取址配置（见 `maidong_core.py` 顶部常量）。
