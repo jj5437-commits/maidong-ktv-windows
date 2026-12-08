@@ -15,6 +15,24 @@
 在 Windows 与 macOS 电脑上搜歌、点歌、切原唱/伴唱，和电视版体验一致。
 **个人非商用，免费开源。**
 
+## 📸 软件截图
+
+### 主界面与播放
+
+![麦动KTV主界面与播放](docs/screenshots/01-main-playing.svg)
+
+### 歌手分类筛选
+
+![麦动KTV歌手分类筛选](docs/screenshots/02-singer-categories.svg)
+
+### 四套皮肤
+
+![麦动KTV四套皮肤](docs/screenshots/03-skins.svg)
+
+### 播放画面分离
+
+![麦动KTV播放画面分离](docs/screenshots/04-detached-video.svg)
+
 ## ✨ 功能
 
 - **71 万首云端曲库**：首次启动自动下载曲库索引，之后搜歌点歌即下即唱
