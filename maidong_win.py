@@ -9,6 +9,7 @@ v1.1：去掉手机遥控、窗口自适应+全屏、播放稳定性调优、歌
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -22,7 +23,8 @@ import time
 # 留给 Player 初始化时报（带平台指引）。
 _IS_DARWIN = sys.platform == "darwin"
 # macOS 版独立编号：从 v1.0 起（功能与 Windows v1.5.4 对齐，版本号不跟 Windows 走）。
-MAC_VERSION = "1.0"
+# v1.1：新增本地曲库（T7 周杰伦 MV）。
+MAC_VERSION = "1.1"
 
 
 def _preload_libmpv(base):
@@ -120,6 +122,11 @@ def load_config():
         "music_volume": 85,
         "vocal_original": True,
         "window_geometry": "",   # 上次窗口大小/位置（saveGeometry 的 base64）
+        # v1.5.5：界面皮肤（深色金/浅色/护眼绿/深蓝）与闲置自动随机播放开关
+        "skin": "深色金",
+        "auto_random": True,
+        # mac v1.1：本地歌曲目录（默认 T7 周杰伦 MV 全集；Windows 端不用）
+        "local_dir": "/Volumes/T7/周杰伦MV全集" if _IS_DARWIN else "",
     }
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -150,11 +157,115 @@ def license_text():
     return "（许可证文件缺失）"
 
 
+# ─────────────────────── 皮肤（v1.5.5） ───────────────────────
+# 只改颜色/样式，不动布局与功能。深色金 = v1.3 以来的默认深色 KTV 风。
+# 样式表用 @TOKEN@ 占位替换（不用 str.format，避免 QSS 的 {} 冲突）。
+SKINS = {
+    "深色金": {
+        "BG": "#0f1117", "PANEL": "#1b1e2b", "SIDE": "#151824", "BORDER": "#2c3049",
+        "ACCENT": "#e6b800", "ACCENT_TEXT": "#ffd94d", "TEXT": "#eef0f6", "MUTED": "#9aa1b8",
+        "BTN": "#252a3f", "BTN_HOVER": "#323a58", "BTN_BORDER": "#3d4364", "BTN_DISABLED": "#1a1d29",
+        "INPUT": "#171a26", "TABLE": "#141724", "TABLE_ALT": "#1a1e2e", "HEAD_BG": "#20243a",
+        "PANE": "#12141f", "TAB": "#1c2033", "TAB_TEXT": "#c9cede", "TAB_HOVER": "#262c47",
+        "SEL_BG": "#e6b800", "SEL_TEXT": "#14161c", "STATUS_BG": "#151824", "SPLITTER": "#23273e",
+    },
+    "浅色": {
+        "BG": "#eef0f2", "PANEL": "#ffffff", "SIDE": "#f7f8fa", "BORDER": "#d3d7de",
+        "ACCENT": "#c8a415", "ACCENT_TEXT": "#8a6d00", "TEXT": "#1c1e24", "MUTED": "#6b7280",
+        "BTN": "#e9ebef", "BTN_HOVER": "#dde1e7", "BTN_BORDER": "#c9ced6", "BTN_DISABLED": "#e2e4e8",
+        "INPUT": "#ffffff", "TABLE": "#ffffff", "TABLE_ALT": "#f3f4f6", "HEAD_BG": "#e8ebf0",
+        "PANE": "#e9ebee", "TAB": "#e4e7ec", "TAB_TEXT": "#4b5563", "TAB_HOVER": "#d5d9e0",
+        "SEL_BG": "#e6b800", "SEL_TEXT": "#14161c", "STATUS_BG": "#e2e5ea", "SPLITTER": "#c9ced6",
+    },
+    "护眼绿": {
+        "BG": "#dfe9dc", "PANEL": "#eef5ea", "SIDE": "#e6f0e1", "BORDER": "#b7cdb2",
+        "ACCENT": "#2e7d32", "ACCENT_TEXT": "#1b5e20", "TEXT": "#1d2b1a", "MUTED": "#5d6f59",
+        "BTN": "#d3e4cf", "BTN_HOVER": "#c2d8bc", "BTN_BORDER": "#a9c4a2", "BTN_DISABLED": "#cfdcc9",
+        "INPUT": "#f4f9f2", "TABLE": "#f2f8ef", "TABLE_ALT": "#e7f0e2", "HEAD_BG": "#d5e5cf",
+        "PANE": "#e2ecdd", "TAB": "#dcead6", "TAB_TEXT": "#3c4f38", "TAB_HOVER": "#cfdfc8",
+        "SEL_BG": "#2e7d32", "SEL_TEXT": "#ffffff", "STATUS_BG": "#d8e6d2", "SPLITTER": "#b7cdb2",
+    },
+    "深蓝": {
+        "BG": "#0b1424", "PANEL": "#16233d", "SIDE": "#121e33", "BORDER": "#2a3c5e",
+        "ACCENT": "#4da3ff", "ACCENT_TEXT": "#7db8ff", "TEXT": "#e8eefc", "MUTED": "#8ba0c4",
+        "BTN": "#1c2c4a", "BTN_HOVER": "#27395c", "BTN_BORDER": "#35507e", "BTN_DISABLED": "#152238",
+        "INPUT": "#101c30", "TABLE": "#111c30", "TABLE_ALT": "#16233d", "HEAD_BG": "#1b2c49",
+        "PANE": "#0e1930", "TAB": "#18263f", "TAB_TEXT": "#b9c8e4", "TAB_HOVER": "#22345a",
+        "SEL_BG": "#4da3ff", "SEL_TEXT": "#0b1424", "STATUS_BG": "#121e33", "SPLITTER": "#2a3c5e",
+    },
+}
+SKIN_NAMES = list(SKINS.keys())
+
+_SKIN_QSS_TEMPLATE = (
+    "QMainWindow, QWidget { background:@BG@; color:@TEXT@; }"
+    "QLabel { color:@TEXT@; background:transparent; }"
+    "QFrame#headerBar { background:@PANEL@; border:1px solid @BORDER@; border-radius:10px; }"
+    "QFrame#sidePanel { background:@SIDE@; border:1px solid @BORDER@; border-radius:10px; }"
+    "QPushButton { background:@BTN@; color:@TEXT@; border:1px solid @BTN_BORDER@;"
+    " border-radius:9px; padding:6px 14px; font-size:15px; min-height:20px; }"
+    "QPushButton:hover { background:@BTN_HOVER@; border-color:@ACCENT@; }"
+    "QPushButton:pressed { background:@ACCENT@; color:@SEL_TEXT@; font-weight:bold; }"
+    "QPushButton:disabled { background:@BTN_DISABLED@; color:@MUTED@; border-color:@BORDER@; }"
+    "QLineEdit, QComboBox, QSpinBox { background:@INPUT@; color:@TEXT@;"
+    " border:1px solid @BTN_BORDER@; border-radius:8px; padding:5px 10px; font-size:14px; }"
+    "QLineEdit:focus, QComboBox:focus { border-color:@ACCENT@; }"
+    "QTableWidget, QListWidget { background:@TABLE@; color:@TEXT@;"
+    " border:1px solid @BORDER@; border-radius:8px; font-size:15px;"
+    " alternate-background-color:@TABLE_ALT@; outline:none; }"
+    "QTableWidget::item, QListWidget::item { padding:4px 10px; border:none; }"
+    "QTableWidget::item:selected, QListWidget::item:selected { background:@SEL_BG@; color:@SEL_TEXT@; font-weight:bold; }"
+    "QHeaderView::section { background:@HEAD_BG@; color:@ACCENT_TEXT@; border:none;"
+    " border-bottom:2px solid @ACCENT@; padding:6px; font-size:14px; font-weight:bold; }"
+    "QTabWidget::pane { border:1px solid @BORDER@; border-radius:8px; background:@PANE@; }"
+    "QTabBar::tab { background:@TAB@; color:@TAB_TEXT@; padding:7px 20px; font-size:15px;"
+    " border:1px solid @BORDER@; border-bottom:none;"
+    " border-top-left-radius:9px; border-top-right-radius:9px; margin-right:4px; }"
+    "QTabBar::tab:hover { background:@TAB_HOVER@; color:@TEXT@; }"
+    "QTabBar::tab:selected { background:@ACCENT@; color:@SEL_TEXT@; font-weight:bold; }"
+    "QSlider::groove:horizontal { height:8px; background:@BORDER@; border-radius:4px; }"
+    "QSlider::sub-page:horizontal { background:@ACCENT@; border-radius:4px; }"
+    "QSlider::handle:horizontal { width:18px; height:18px; background:@ACCENT_TEXT@;"
+    " border:2px solid @SEL_TEXT@; border-radius:10px; margin:-6px 0; }"
+    "QProgressBar { background:@INPUT@; border:1px solid @BTN_BORDER@; border-radius:6px;"
+    " text-align:center; color:@ACCENT_TEXT@; font-size:13px; }"
+    "QProgressBar::chunk { background:@ACCENT@; border-radius:5px; }"
+    "QStatusBar { background:@STATUS_BG@; color:@ACCENT_TEXT@; font-size:14px; }"
+    "QStatusBar::item { border:none; }"
+    "QSplitter::handle { background:@SPLITTER@; }"
+    "QSplitter::handle:horizontal { width:6px; }"
+    "QSplitter::handle:vertical { height:6px; }"
+    "QScrollBar:vertical { background:@INPUT@; width:12px; border:none; }"
+    "QScrollBar::handle:vertical { background:@BTN_BORDER@; border-radius:6px; min-height:32px; }"
+    "QScrollBar::handle:vertical:hover { background:@ACCENT@; }"
+    "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
+    "QRadioButton { font-size:15px; spacing:6px; }"
+    "QTextEdit { background:@TABLE@; color:@TEXT@; border:1px solid @BORDER@; border-radius:8px; font-size:14px; }"
+)
+
+
+def skin_tokens(name):
+    return SKINS.get(name) or SKINS["深色金"]
+
+
+def skin_stylesheet(name):
+    s = _SKIN_QSS_TEMPLATE
+    for k, v in skin_tokens(name).items():
+        s = s.replace("@" + k + "@", v)
+    return s
+
+
 # ─────────────────────── 控制器（状态+队列+持久化） ───────────────────────
 
 from PySide6.QtCore import QObject, Signal
 
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
+
+# v1.5.5：已点历史（闲置自动随机播放的歌单来源）。单独文件 played_history.json，
+# 与 state.json 分开——state 是“当前队列+进度”，history 是“点过的所有歌”。
+HISTORY_PATH = os.path.join(DATA_DIR, "played_history.json")
+HISTORY_MAX = 200
+# v1.5.5：闲置多久后自动随机播一首（秒）。无点歌、当前无歌、队列空、未在播时才触发。
+IDLE_AUTOPLAY_SECONDS = 60
 
 
 class Controller(QObject):
@@ -167,11 +278,13 @@ class Controller(QObject):
     catalog_progress = Signal(int, str)    # pct, detail
     catalog_done = Signal(bool, str)       # ok, message
     status_msg = Signal(str)
+    local_changed = Signal()               # mac v1.1：本地扫描完成
 
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
         self.db = core.MuseDb(os.path.join(DATA_DIR, "muse.db"))
+        self.local_lib = core.LocalLibrary(DATA_DIR, logger=log)
         self.catalog = core.CatalogSync(DATA_DIR, logger=log)
         self.resolver = core.SongUrlResolver(logger=log)
         self._lock = threading.Lock()
@@ -184,6 +297,48 @@ class Controller(QObject):
         self._downloading = set()
         self._last_state_save = 0.0
         self.shutting_down = False   # 关窗时置位，阻止 end-file 误触发切歌写坏续播状态
+        self.played_history = self._load_history()  # v1.5.5：已点历史（持久化）
+
+    # ── 已点历史（v1.5.5：闲置自动随机播放的来源） ──
+    def _load_history(self):
+        try:
+            with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return [s for s in (data or []) if isinstance(s, dict) and s.get("id")][:HISTORY_MAX]
+        except (OSError, ValueError):
+            return []
+
+    def _save_history(self):
+        try:
+            tmp = HISTORY_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.played_history, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, HISTORY_PATH)
+        except OSError as e:
+            log(f"[history] save failed {type(e).__name__}: {e}")
+
+    def record_played(self, song):
+        """一首歌开始播放时记入历史（去重、最近的在前、上限 200 首、落盘）。"""
+        if not song or not song.get("id"):
+            return
+        with self._lock:
+            self.played_history = [s for s in self.played_history if s.get("id") != song["id"]]
+            self.played_history.insert(0, dict(song))
+            self.played_history = self.played_history[:HISTORY_MAX]
+        self._save_history()
+
+    def pick_random_history(self, exclude_id=None):
+        """从已点历史里随机挑一首（尽量不重复刚播完的那首；历史为空返回 None）。"""
+        import random
+
+        pool = [s for s in self.played_history if s.get("id") != exclude_id]
+        if not pool and self.played_history:
+            pool = list(self.played_history)
+        if not pool:
+            return None
+        return random.choice(pool)
 
     # ── 基础 ──
     def state_version(self):
@@ -260,6 +415,9 @@ class Controller(QObject):
         return current, position
 
     def cache_path(self, song):
+        # mac v1.1：本地歌的“缓存路径”就是它自己的文件路径（T7 上原文件）
+        if (song.get("id") or "").startswith("local:"):
+            return song.get("localPath") or ""
         return os.path.join(self.cfg["cache_dir"], song.get("filename") or "")
 
     def is_cached(self, song):
@@ -363,6 +521,14 @@ class Controller(QObject):
 
     # ── 下载后播放（下载完成才交给播放器） ──
     def ensure_and_play(self, song):
+        # mac v1.1：本地歌不走下载，直接播原文件；T7 没接上时只报状态不崩
+        if (song.get("id") or "").startswith("local:"):
+            path = song.get("localPath") or ""
+            if not path or not os.path.isfile(path):
+                self.status_msg.emit(f"本地文件不存在：{song.get('title', '')}，请在设置里重新扫描")
+                return
+            self.play_now.emit({**song, "localPath": path})
+            return
         if self.is_cached(song):
             path = self.cache_path(song)
             if core.is_encrypted_ts(path):
@@ -391,6 +557,9 @@ class Controller(QObject):
     def _predownload_next(self):
         with self._lock:
             nxt = self.queue[0] if self.queue else None
+        # mac v1.1：本地歌不用预下载（原文件就在磁盘上）
+        if nxt and (nxt.get("id") or "").startswith("local:"):
+            return
         if nxt and not self.is_cached(nxt) and nxt["id"] not in self._downloading:
             threading.Thread(target=self._download_worker, args=(nxt, False), daemon=True).start()
 
@@ -450,6 +619,24 @@ class Controller(QObject):
         except Exception as e:
             log(f"[catalog] download failed {type(e).__name__}: {e}")
             self.catalog_done.emit(False, f"曲库下载失败：{e}")
+
+    # ── 本地曲库扫描（mac v1.1：后台线程，不卡界面） ──
+    def start_local_scan(self):
+        def _work():
+            d = (self.cfg.get("local_dir") or "").strip()
+            if not d:
+                self.status_msg.emit("未设置本地歌曲目录")
+                return
+            try:
+                added, removed, total = self.local_lib.scan(d)
+                self.status_msg.emit(f"本地曲库已更新：共 {total} 首（新增 {added}，移除 {removed}）")
+            except Exception as e:
+                log(f"[local] scan failed {type(e).__name__}: {e}")
+                self.status_msg.emit(f"本地扫描失败：{e}")
+                return
+            self.local_changed.emit()
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def check_catalog_update_async(self):
         threading.Thread(target=self._catalog_check_worker, daemon=True).start()
@@ -528,9 +715,15 @@ class Player:
             except Exception:
                 pass
 
+        # mac v1.1 冒烟用：SSH 会话拿不到 Screen 时 vo=gpu 会卡在
+        # DisplayLink 上（mpv 报 no Screen or DisplayLink available，
+        # time-pos 停在 0、同步调用全堵住；vo=null 下同一文件正常播，
+        # 官方 .ts 也一样卡——与文件无关，是环境）。测逻辑时可设
+        # MAIDONG_MPV_VO=null；默认 gpu，正常使用不受影响。
+        _vo = os.environ.get("MAIDONG_MPV_VO", "gpu")
         _base_opts = dict(
             wid=str(int(widget.winId())),
-            vo="gpu",
+            vo=_vo,
             cache="yes",
             demuxer_max_bytes="256MiB",
             demuxer_max_back_bytes="64MiB",
@@ -560,7 +753,7 @@ class Player:
         for _extra in _attempts:
             try:
                 self.mpv = mpv.MPV(**{**_base_opts, **_extra})
-                log(f"[player] mpv created opts={_extra}")
+                log(f"[player] mpv created opts={{'vo': '{_vo}', **_extra}}")
                 break
             except Exception as e:  # noqa: BLE001
                 _last_err = e
@@ -648,18 +841,30 @@ class Player:
         self._obs_cache[name] = value
 
     def _cmd_loop(self):
+        # mac v1.1：命令带名字+起止日志——命令线程一旦卡住（如 seek 在 VO
+        # 重配置期阻塞），日志里只剩 start 没有 end，能直接定位是哪条命令。
         while True:
             fn = self._cmd_queue.get()
             if fn is None:
                 return
+            _name = getattr(fn, "_mpv_name", "?")
+            _t0 = time.time()
+            log(f"[player] mpv cmd start {_name}")
             try:
                 fn()
             except Exception as e:  # noqa: BLE001
-                log(f"[player] mpv cmd failed {type(e).__name__}: {e}")
+                log(f"[player] mpv cmd {_name} failed {type(e).__name__}: {e} elapsed={time.time()-_t0:.1f}s")
+            else:
+                _el = time.time() - _t0
+                if _el > 1.0:
+                    log(f"[player] mpv cmd {_name} slow elapsed={_el:.1f}s")
+                else:
+                    log(f"[player] mpv cmd end {_name} elapsed={_el:.2f}s")
 
-    def _mpv_call(self, fn):
+    def _mpv_call(self, fn, name="?"):
         """macOS：mpv 调用发往专用线程（见上）；Windows 直接执行。"""
         if _IS_DARWIN:
+            fn._mpv_name = name
             self._cmd_queue.put(fn)
         else:
             fn()
@@ -670,7 +875,7 @@ class Player:
         # 这时才需要吞掉它；无文件时置位会误吞新文件的自然播完（连播 bug）。
         if _IS_DARWIN:
             self._expect_stop = self._obs_cache.get("path") is not None
-            self._mpv_call(lambda: self.mpv.play(path))
+            self._mpv_call(lambda: self.mpv.play(path), "play")
         else:
             try:
                 self._expect_stop = self.mpv.path is not None
@@ -678,17 +883,38 @@ class Player:
                 self._expect_stop = False
             self.mpv.play(path)
 
+    def set_video_widget(self, widget):
+        """把视频画面切换到另一个窗口部件（v1.5.5：播放窗口分离/合回）。
+
+        mpv 的 wid 选项运行时可改，改后 VO 重建、音频与播放位置不受影响；
+        新窗口部件须已创建原生句柄（调用前先 show）。返回 True=切换成功。
+        """
+        try:
+            wid = int(widget.winId())
+        except Exception:
+            return False
+        try:
+            if _IS_DARWIN:
+                self._mpv_call(lambda: setattr(self.mpv, "wid", wid), "set wid")
+            else:
+                self.mpv.wid = wid
+            log(f"[player] wid -> {wid}")
+            return True
+        except Exception as e:  # noqa: BLE001
+            log(f"[player] wid switch failed {type(e).__name__}: {e}")
+            return False
+
     def stop(self):
         self._expect_stop = True
         try:
-            self._mpv_call(lambda: self.mpv.stop())
+            self._mpv_call(lambda: self.mpv.stop(), "stop")
         except Exception:
             pass
 
     def toggle_pause(self):
         if _IS_DARWIN:
             try:
-                self._mpv_call(lambda: self.mpv.command("cycle", "pause"))
+                self._mpv_call(lambda: self.mpv.command("cycle", "pause"), "cycle pause")
             except Exception:
                 pass
         else:
@@ -697,7 +923,7 @@ class Player:
     def set_pause(self, paused):
         if _IS_DARWIN:
             try:
-                self._mpv_call(lambda: self.mpv.command("set", "pause", "yes" if paused else "no"))
+                self._mpv_call(lambda: self.mpv.command("set", "pause", "yes" if paused else "no"), "set pause")
             except Exception:
                 pass
         else:
@@ -725,7 +951,7 @@ class Player:
     def seek(self, seconds):
         try:
             if _IS_DARWIN:
-                self._mpv_call(lambda: self.mpv.command("seek", float(seconds), "absolute"))
+                self._mpv_call(lambda: self.mpv.command("seek", float(seconds), "absolute"), "seek")
             else:
                 self.mpv.time_pos = float(seconds)
         except Exception:
@@ -775,8 +1001,13 @@ class Player:
             return None
 
     def seek_percent(self, pct):
+        # mac v1.1：之前这里绕过命令线程直接调 mpv（主线程调 API，正是
+        # v1.0 死锁的根源），改走 _mpv_call。
         try:
-            self.mpv.command("seek", float(pct), "absolute-percent")
+            if _IS_DARWIN:
+                self._mpv_call(lambda: self.mpv.command("seek", float(pct), "absolute-percent"), "seek-percent")
+            else:
+                self.mpv.command("seek", float(pct), "absolute-percent")
         except Exception:
             pass
 
@@ -784,7 +1015,7 @@ class Player:
         try:
             if _IS_DARWIN:
                 _v = max(0, min(100, int(volume_0_100)))
-                self._mpv_call(lambda: self.mpv.command("set", "volume", _v))
+                self._mpv_call(lambda: self.mpv.command("set", "volume", _v), "set volume")
             else:
                 self.mpv.volume = max(0, min(100, int(volume_0_100)))
         except Exception:
@@ -793,7 +1024,7 @@ class Player:
     def terminate(self):
         self._expect_stop = True
         try:
-            self._mpv_call(lambda: self.mpv.terminate())
+            self._mpv_call(lambda: self.mpv.terminate(), "terminate")
         except Exception:
             pass
 
@@ -847,6 +1078,18 @@ class Player:
     # ── 原唱/伴唱 ──
     def apply_vocal(self, song):
         """按安卓版逻辑：双音轨优先切轨，单音轨按 accomp/手动声道模式切声道。"""
+        # mac v1.1：本地 MV 只有单条音轨（实测伊斯坦堡(KTV版) 仅 1 条 mp3
+        # 单声道），原唱/伴唱切换无效，强制立体声直通，避免声道模式误 pan。
+        if (song or {}).get("id", "").startswith("local:"):
+            try:
+                if _IS_DARWIN:
+                    self._mpv_call(lambda: self.mpv.command("set", "af", ""), "set af (local)")
+                else:
+                    self.mpv.af = ""
+            except Exception:
+                pass
+            log("[player] local song: vocal switch N/A, stereo passthrough")
+            return
         cfg = self.controller.cfg
         original = bool(cfg.get("vocal_original", True))
         mode = cfg.get("channel_mode", "自动")
@@ -865,8 +1108,8 @@ class Player:
             try:
                 if _IS_DARWIN:
                     _aid = target.get("id")
-                    self._mpv_call(lambda: self.mpv.command("set", "aid", _aid))
-                    self._mpv_call(lambda: self.mpv.command("set", "af", ""))
+                    self._mpv_call(lambda: self.mpv.command("set", "aid", _aid), "set aid")
+                    self._mpv_call(lambda: self.mpv.command("set", "af", ""), "set af")
                 else:
                     self.mpv.aid = target.get("id")
                     self.mpv.af = ""
@@ -892,7 +1135,7 @@ class Player:
                 pan = ""
         try:
             if _IS_DARWIN:
-                self._mpv_call(lambda: self.mpv.command("set", "af", pan))
+                self._mpv_call(lambda: self.mpv.command("set", "af", pan), "set af")
             else:
                 self.mpv.af = pan
             log(f"[player] vocal by channel original={original} pan={pan or 'stereo'}")
@@ -904,7 +1147,7 @@ class Player:
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QMainWindow, QMessageBox, QProgressBar, QPushButton,
     QRadioButton, QSlider, QSplitter, QTableWidget, QTableWidgetItem,
     QTabWidget, QTextEdit, QVBoxLayout, QWidget,
@@ -968,6 +1211,28 @@ class SongTable(QTableWidget):
         return self.songs[r] if 0 <= r < len(self.songs) else None
 
 
+class DetachedVideoWindow(QWidget):
+    """分离出来的播放画面窗口（v1.5.5）：可拖动、改大小；关闭 = 合回主窗口。"""
+
+    def __init__(self, on_close):
+        super().__init__()
+        self._on_close = on_close
+        self.setWindowTitle("麦动KTV - 播放画面")
+        self.resize(960, 540)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.video = QWidget()
+        self.video.setStyleSheet("background:#000;")
+        lay.addWidget(self.video)
+
+    def closeEvent(self, event):
+        try:
+            self._on_close()
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, controller):
         super().__init__()
@@ -978,10 +1243,16 @@ class MainWindow(QMainWindow):
         self._seeking = False
         self._is_fullscreen = False
         self._pending_seek = 0.0      # 续播：文件加载后 seek 到上次进度
+        self._pending_seek_song_id = None  # mac v1.1：续播 seek 只对恢复的那首歌生效
         self._last_cursor_pos = None
         self._cursor_idle_s = 0.0
         self._stats_tick = 0
         self._disp_pct = 0  # 进度条平滑显示值（0-1000），同文件内单调不回退
+        self._skin_name = "深色金"   # v1.5.5：当前皮肤
+        self._idle_since = None      # v1.5.5：闲置计时起点（None=未闲置）
+        self._video_detached = False  # v1.5.5：播放画面是否已分离
+        self._video_window = None
+        self._detached_video = None
         self.setWindowTitle(f"{APP_TITLE} v{VERSION}")
         self.setMinimumSize(1024, 640)
         self.resize(1280, 800)
@@ -1006,51 +1277,7 @@ class MainWindow(QMainWindow):
 
     # ── UI 构建（v1.3：深色 KTV 风重做，布局模仿安卓电视版） ──
     def _build_ui(self):
-        self.setStyleSheet(
-            "QMainWindow, QWidget { background:#0f1117; color:#eef0f6; }"
-            "QLabel { color:#eef0f6; background:transparent; }"
-            "QFrame#headerBar { background:#1b1e2b; border:1px solid #2c3049; border-radius:10px; }"
-            "QFrame#sidePanel { background:#151824; border:1px solid #2c3049; border-radius:10px; }"
-            "QPushButton { background:#252a3f; color:#f5f6fa; border:1px solid #3d4364;"
-            " border-radius:9px; padding:6px 14px; font-size:15px; min-height:20px; }"
-            "QPushButton:hover { background:#323a58; border-color:#e6b800; }"
-            "QPushButton:pressed { background:#e6b800; color:#14161c; font-weight:bold; }"
-            "QPushButton:disabled { background:#1a1d29; color:#6b7186; border-color:#2c3049; }"
-            "QLineEdit, QComboBox, QSpinBox { background:#171a26; color:#f5f6fa;"
-            " border:1px solid #3d4364; border-radius:8px; padding:5px 10px; font-size:14px; }"
-            "QLineEdit:focus, QComboBox:focus { border-color:#e6b800; }"
-            "QTableWidget, QListWidget { background:#141724; color:#eef0f6;"
-            " border:1px solid #2c3049; border-radius:8px; font-size:15px;"
-            " alternate-background-color:#1a1e2e; outline:none; }"
-            "QTableWidget::item, QListWidget::item { padding:4px 10px; border:none; }"
-            "QTableWidget::item:selected, QListWidget::item:selected { background:#e6b800; color:#14161c; font-weight:bold; }"
-            "QHeaderView::section { background:#20243a; color:#ffd94d; border:none;"
-            " border-bottom:2px solid #e6b800; padding:6px; font-size:14px; font-weight:bold; }"
-            "QTabWidget::pane { border:1px solid #2c3049; border-radius:8px; background:#12141f; }"
-            "QTabBar::tab { background:#1c2033; color:#c9cede; padding:7px 20px; font-size:15px;"
-            " border:1px solid #2c3049; border-bottom:none;"
-            " border-top-left-radius:9px; border-top-right-radius:9px; margin-right:4px; }"
-            "QTabBar::tab:hover { background:#262c47; color:#ffffff; }"
-            "QTabBar::tab:selected { background:#e6b800; color:#14161c; font-weight:bold; }"
-            "QSlider::groove:horizontal { height:8px; background:#2c3049; border-radius:4px; }"
-            "QSlider::sub-page:horizontal { background:#e6b800; border-radius:4px; }"
-            "QSlider::handle:horizontal { width:18px; height:18px; background:#ffd94d;"
-            " border:2px solid #14161c; border-radius:10px; margin:-6px 0; }"
-            "QProgressBar { background:#171a26; border:1px solid #3d4364; border-radius:6px;"
-            " text-align:center; color:#ffd94d; font-size:13px; }"
-            "QProgressBar::chunk { background:#e6b800; border-radius:5px; }"
-            "QStatusBar { background:#151824; color:#ffd94d; font-size:14px; }"
-            "QStatusBar::item { border:none; }"
-            "QSplitter::handle { background:#23273e; }"
-            "QSplitter::handle:horizontal { width:6px; }"
-            "QSplitter::handle:vertical { height:6px; }"
-            "QScrollBar:vertical { background:#171a26; width:12px; border:none; }"
-            "QScrollBar::handle:vertical { background:#3d4364; border-radius:6px; min-height:32px; }"
-            "QScrollBar::handle:vertical:hover { background:#e6b800; }"
-            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
-            "QRadioButton { font-size:15px; spacing:6px; }"
-            "QTextEdit { background:#141724; color:#eef0f6; border:1px solid #2c3049; border-radius:8px; font-size:14px; }"
-        )
+        self.setStyleSheet(skin_stylesheet(self.cfg.get("skin") or "深色金"))
         central = QWidget()
         root = QVBoxLayout(central)
         # v1.5.3：收紧边距/间距，给列表区省出纵向空间
@@ -1143,11 +1370,15 @@ class MainWindow(QMainWindow):
         self._refresh_vocal_btn()
         self.btn_full = QPushButton("全屏")
         self.btn_full.clicked.connect(self._toggle_fullscreen)
+        # v1.5.5：播放画面分离/合回
+        self.btn_detach = QPushButton("分离画面")
+        self.btn_detach.clicked.connect(self._toggle_detach)
         ctrl.addWidget(self.btn_pause)
         ctrl.addWidget(self.btn_next)
         ctrl.addWidget(self.btn_replay)
         ctrl.addWidget(self.btn_vocal)
         ctrl.addWidget(self.btn_full)
+        ctrl.addWidget(self.btn_detach)
         self.progress = QSlider(Qt.Horizontal)
         # v1.3 修复进度条：旧代码没设量程（默认 0-99）却按 0-1000 赋值，
         # 进度条 10% 后就顶满、拖动 seek 也只能跳到前 10%。
@@ -1172,6 +1403,9 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_category_tab(), "分类")
         self.tabs.addTab(self._build_singer_tab(), "歌手")
         self.tabs.addTab(self._build_search_tab(), "搜索")
+        # mac v1.1：本地曲库页签（只在 macOS 显示，Windows 行为不变）
+        if _IS_DARWIN:
+            self.tabs.addTab(self._build_local_tab(), "本地")
         self.tabs.addTab(self._build_settings_tab(), "设置")
         self.tabs.addTab(self._build_about_tab(), "关于")
 
@@ -1194,6 +1428,35 @@ class MainWindow(QMainWindow):
         root.addWidget(self.dl_progress)
         self.setCentralWidget(central)
         self.statusBar().showMessage("就绪")
+        # v1.5.5：按配置换皮肤（主样式表 + 带强调色的内联标签一起换）
+        self._apply_skin(self.cfg.get("skin") or "深色金")
+
+    def _apply_skin(self, name):
+        """换皮肤：主样式表 + 带强调色的内联标签一起换；只改颜色，不动布局。"""
+        tok = skin_tokens(name)
+        self._skin_name = name
+        self.setStyleSheet(skin_stylesheet(name))
+        if hasattr(self, "header_label"):
+            self.header_label.setStyleSheet(f"font-size:18px; font-weight:bold; color:{tok['TEXT']};")
+        if hasattr(self, "now_label"):
+            self.now_label.setStyleSheet(f"font-size:17px;font-weight:bold;color:{tok['ACCENT_TEXT']};")
+        if hasattr(self, "lyric_cur"):
+            self.lyric_cur.setStyleSheet(f"font-size:20px;font-weight:bold;color:{tok['TEXT']};")
+        if hasattr(self, "lyric_next"):
+            self.lyric_next.setStyleSheet(f"font-size:15px;color:{tok['MUTED']};")
+        if hasattr(self, "queue_title"):
+            self.queue_title.setStyleSheet(f"font-size:15px;font-weight:bold;color:{tok['ACCENT_TEXT']};")
+        if hasattr(self, "time_label"):
+            self.time_label.setStyleSheet(f"font-size:15px;font-weight:bold;color:{tok['ACCENT_TEXT']};")
+        if hasattr(self, "queue_list"):
+            self._refresh_queue()
+
+    def _on_skin_changed(self, name):
+        """设置页换皮肤：立即生效并保存（不用等点保存设置）。"""
+        self.cfg["skin"] = name
+        self._apply_skin(name)
+        save_config(self.cfg)
+        self.statusBar().showMessage(f"皮肤已切换：{name}")
 
     def _apply_initial_split(self):
         try:
@@ -1272,6 +1535,76 @@ class MainWindow(QMainWindow):
         box.addLayout(row2)
         return w
 
+    # ── 本地曲库页签（mac v1.1） ──
+    def _build_local_tab(self):
+        w = QWidget()
+        box = QVBoxLayout(w)
+        row = QHBoxLayout()
+        self.local_search = QLineEdit()
+        self.local_search.setPlaceholderText("在本地歌曲里搜歌名 / 歌手，回车搜索")
+        self.local_search.returnPressed.connect(lambda: self._do_local_search(0))
+        b = QPushButton("搜索")
+        b.clicked.connect(lambda: self._do_local_search(0))
+        b_scan = QPushButton("重新扫描")
+        b_scan.clicked.connect(self._rescan_local)
+        row.addWidget(self.local_search, 1)
+        row.addWidget(b)
+        row.addWidget(b_scan)
+        box.addLayout(row)
+        self.local_info_label = QLabel("本地曲库：—")
+        box.addWidget(self.local_info_label)
+        self.local_table = SongTable(self._order, self.controller.play_immediately)
+        box.addWidget(self.local_table, 1)
+        row2 = QHBoxLayout()
+        b1 = QPushButton("点歌")
+        b1.clicked.connect(lambda: self.local_table.selected_song() and self._order(self.local_table.selected_song()))
+        b2 = QPushButton("立即播放")
+        b2.clicked.connect(lambda: self.local_table.selected_song() and self.controller.play_immediately(self.local_table.selected_song()))
+        self.local_page = 0
+        prev_b = QPushButton("上一页")
+        prev_b.clicked.connect(lambda: self._do_local_search(self.local_page - 1))
+        next_b = QPushButton("下一页")
+        next_b.clicked.connect(lambda: self._do_local_search(self.local_page + 1))
+        self.local_page_label = QLabel("")
+        row2.addWidget(b1)
+        row2.addWidget(b2)
+        row2.addStretch(1)
+        row2.addWidget(prev_b)
+        row2.addWidget(self.local_page_label)
+        row2.addWidget(next_b)
+        box.addLayout(row2)
+        return w
+
+    def _do_local_search(self, page):
+        if page < 0:
+            return
+        kw = self.local_search.text().strip()
+        if kw:
+            songs = self.controller.local_lib.search(kw, page * PAGE_SIZE, PAGE_SIZE)
+            total = self.controller.local_lib.count_search(kw)
+        else:
+            songs = self.controller.local_lib.list_all(page * PAGE_SIZE, PAGE_SIZE)
+            total = self.controller.local_lib.count_all()
+        if not songs and page > 0:
+            return
+        self.local_page = page
+        self.local_table.set_songs(songs)
+        self.local_page_label.setText(f"{page_label_text(page, total)}（共 {total} 首）")
+        self._refresh_local_label()
+
+    def _refresh_local_label(self):
+        n = self.controller.local_lib.count_all()
+        d = (self.cfg.get("local_dir") or "").strip()
+        self.local_info_label.setText(f"本地曲库：{n} 首　目录：{d or '未设置'}")
+
+    def _rescan_local(self):
+        self.statusBar().showMessage("正在扫描本地歌曲…")
+        self.controller.start_local_scan()
+
+    def _on_local_changed(self):
+        self._refresh_local_label()
+        self._do_local_search(0)
+
     def _build_category_tab(self):
         w = QWidget()
         box = QHBoxLayout(w)
@@ -1314,6 +1647,15 @@ class MainWindow(QMainWindow):
         w = QWidget()
         box = QHBoxLayout(w)
         left = QVBoxLayout()
+        # v1.5.5：歌手分类筛选（港台男/港台女/内地男/内地女/组合/外国/
+        # 热门/其他·未分类；分类条件见 core.SINGER_CATEGORIES）
+        crow = QHBoxLayout()
+        crow.addWidget(QLabel("分类"))
+        self.singer_cat_combo = QComboBox()
+        self.singer_cat_combo.addItems([label for _k, label, _c in core.SINGER_CATEGORIES])
+        self.singer_cat_combo.currentIndexChanged.connect(lambda _i: self._load_singers(0))
+        crow.addWidget(self.singer_cat_combo, 1)
+        left.addLayout(crow)
         srow = QHBoxLayout()
         self.singer_search = QLineEdit()
         self.singer_search.setPlaceholderText("搜歌手（名字/拼音首字母）")
@@ -1375,6 +1717,20 @@ class MainWindow(QMainWindow):
         row.addWidget(b_browse)
         box.addLayout(row)
 
+        # mac v1.1：本地歌曲目录（只在 macOS 显示）
+        if _IS_DARWIN:
+            row = QHBoxLayout()
+            row.addWidget(QLabel("本地歌曲目录"))
+            self.local_edit = QLineEdit(self.cfg.get("local_dir", ""))
+            row.addWidget(self.local_edit, 1)
+            b_browse_local = QPushButton("浏览…")
+            b_browse_local.clicked.connect(self._browse_local)
+            row.addWidget(b_browse_local)
+            b_rescan = QPushButton("重新扫描")
+            b_rescan.clicked.connect(self._rescan_local)
+            row.addWidget(b_rescan)
+            box.addLayout(row)
+
         row = QHBoxLayout()
         row.addWidget(QLabel("取址分辨率"))
         self.res_combo = QComboBox()
@@ -1386,6 +1742,20 @@ class MainWindow(QMainWindow):
         self.chan_combo.addItems(["自动", "左伴右原", "右伴左原", "立体声"])
         self.chan_combo.setCurrentText(self.cfg.get("channel_mode", "自动"))
         row.addWidget(self.chan_combo)
+        row.addStretch(1)
+        box.addLayout(row)
+
+        # v1.5.5：界面皮肤 + 闲置自动随机播放
+        row = QHBoxLayout()
+        row.addWidget(QLabel("界面皮肤"))
+        self.skin_combo = QComboBox()
+        self.skin_combo.addItems(SKIN_NAMES)
+        self.skin_combo.setCurrentText(self.cfg.get("skin") or "深色金")
+        self.skin_combo.currentTextChanged.connect(self._on_skin_changed)
+        row.addWidget(self.skin_combo)
+        self.auto_random_check = QCheckBox("无人点歌时自动随机播放已点歌曲")
+        self.auto_random_check.setChecked(bool(self.cfg.get("auto_random", True)))
+        row.addWidget(self.auto_random_check)
         row.addStretch(1)
         box.addLayout(row)
 
@@ -1492,10 +1862,16 @@ class MainWindow(QMainWindow):
             self._load_languages()
             self._load_singers(0)
             self.controller.check_catalog_update_async()
+        # mac v1.1：本地曲库——先显示上次入库内容，再后台扫描同步
+        if _IS_DARWIN:
+            self.controller.local_changed.connect(self._on_local_changed)
+            self._do_local_search(0)
+            self.controller.start_local_scan()
         # v1.1：恢复已点列表并从上次歌曲/进度续播
         current, position = self.controller.restore_state()
         if current:
             self._pending_seek = position
+            self._pending_seek_song_id = current.get("id")
             self.statusBar().showMessage(f"已恢复上次播放：{current.get('title', '')}")
             self.controller.ensure_and_play(current)
 
@@ -1566,11 +1942,18 @@ class MainWindow(QMainWindow):
         self.cat_page_label.setText(page_label_text(page, self.controller.db.count_songs_in_playlist(pid)))
 
     # ── 歌手 ──
+    def _singer_category(self):
+        idx = self.singer_cat_combo.currentIndex() if hasattr(self, "singer_cat_combo") else 0
+        if 0 <= idx < len(core.SINGER_CATEGORIES):
+            return core.SINGER_CATEGORIES[idx][0]
+        return "all"
+
     def _load_singers(self, page):
         if page < 0 or not self.controller.db.open():
             return
         kw = self.singer_search.text().strip()
-        singers = self.controller.db.singers(kw, page * PAGE_SIZE, PAGE_SIZE)
+        cat = self._singer_category()
+        singers = self.controller.db.singers(kw, page * PAGE_SIZE, PAGE_SIZE, cat)
         if not singers and page > 0:
             return
         self.singer_page = page
@@ -1579,7 +1962,7 @@ class MainWindow(QMainWindow):
         self.singer_list.addItems(
             [f"{s['name']}（{s['songCount']} 首）" for s in singers]
         )
-        self.singer_page_label.setText(page_label_text(page, self.controller.db.count_singers(kw)))
+        self.singer_page_label.setText(page_label_text(page, self.controller.db.count_singers(kw, cat)))
         if singers:
             self.singer_list.setCurrentRow(0)
 
@@ -1628,7 +2011,8 @@ class MainWindow(QMainWindow):
                 if it is not None:
                     from PySide6.QtGui import QColor
 
-                    it.setForeground(QColor("#ffd94d"))
+                    # v1.5.5：下一首高亮色跟皮肤走
+                    it.setForeground(QColor(skin_tokens(self._skin_name)["ACCENT_TEXT"]))
         self.queue_title.setText(f"已点列表（{len(self.controller.queue)} 首）")
         self._refresh_now()
 
@@ -1644,6 +2028,11 @@ class MainWindow(QMainWindow):
 
     def _refresh_now(self):
         cur = self.controller.current
+        # mac v1.1：本地歌单音轨无原唱/伴唱切换，按钮置灰并提示
+        if hasattr(self, "btn_vocal"):
+            is_local = bool(cur and str(cur.get("id", "")).startswith("local:"))
+            self.btn_vocal.setEnabled(not is_local)
+            self.btn_vocal.setToolTip("本地 MV 为单音轨，无原唱/伴唱切换" if is_local else "")
         nxt = self.controller.queue[0] if self.controller.queue else None
         self.now_label.setText(
             f"正在播放：{cur.get('title', '')} - {cur.get('singer', '')}" if cur else "未播放"
@@ -1657,6 +2046,8 @@ class MainWindow(QMainWindow):
         path = song.get("localPath") or self.controller.cache_path(song)
         if not self.player or not os.path.isfile(path):
             return
+        # v1.5.5：一首歌开始播就记入已点历史（闲置自动随机播放的来源）
+        self.controller.record_played(song)
         log(f"[player] play {song.get('title')} file={os.path.basename(path)}")
         self._disp_pct = 0
         self.progress.setValue(0)
@@ -1668,12 +2059,20 @@ class MainWindow(QMainWindow):
 
     def _on_file_loaded(self):
         cur = self.controller.current
+        # 关窗 teardown 期间文件刚好加载完：mpv 正在 terminate，此时再读
+        # track-list/切音轨会撞 access violation——直接跳过（冒烟实测抓到）。
+        if self.controller.shutting_down:
+            return
         if self.player and cur:
             self.player.apply_vocal(cur)
-            if self._pending_seek > 1:
+            # 续播 seek 只对恢复的那首歌生效：恢复后用户又点了别的歌时，
+            # 旧进度绝不能套到新歌头上（mac v1.1 冒烟实测：190.2s 被误用于
+            # 新点的本地歌，随后一条 mpv 命令报 -12 失败、连播卡死）。
+            if self._pending_seek > 1 and cur.get("id") == self._pending_seek_song_id:
                 self.player.seek(self._pending_seek)
                 log(f"[player] resume seek to {self._pending_seek:.1f}s")
-                self._pending_seek = 0.0
+            self._pending_seek = 0.0
+            self._pending_seek_song_id = None
 
     def _toggle_pause(self):
         if not self.player:
@@ -1750,6 +2149,28 @@ class MainWindow(QMainWindow):
             st = self.player.stats()
             log(f"[stats] pos={pos:.1f} drops={st['drops']} dec_drops={st['dec_drops']} "
                 f"delayed={st['delayed']} avsync={st['avsync']:+.3f} asc={st['asc']:.3f} hwdec={st['hwdec']} mpverr={st['mpv_err']}")
+        # v1.5.5：闲置自动随机播放——无人点歌、当前无歌、队列空、未在播、
+        # 且开关打开、历史非空时，闲置满 60 秒后随机播一首已点过的歌。
+        # 用户一点歌（队列非空或正在播）立刻重置计时，绝不抢正在播的歌；
+        # 自动播出的歌播完后重新进入闲置计时，下一首继续随机。
+        if self.cfg.get("auto_random", True) and not self.controller.shutting_down:
+            _idle = (
+                self.controller.current is None
+                and not self.controller.queue
+                and not self.player.playing
+                and not self.controller._downloading
+            )
+            if _idle:
+                if self._idle_since is None:
+                    self._idle_since = time.time()
+                elif time.time() - self._idle_since >= IDLE_AUTOPLAY_SECONDS:
+                    self._idle_since = None
+                    _song = self.controller.pick_random_history()
+                    if _song is not None:
+                        log(f"[autoplay] idle {IDLE_AUTOPLAY_SECONDS}s, random play: {_song.get('title')} - {_song.get('singer', '')}")
+                        self.controller.play_immediately(_song)
+            else:
+                self._idle_since = None
         # 全屏时鼠标静止 3 秒自动隐藏控制条（光标轮询，mpv 嵌入窗口不转发鼠标事件）
         if self._is_fullscreen:
             from PySide6.QtGui import QCursor
@@ -1805,6 +2226,47 @@ class MainWindow(QMainWindow):
         self.statusBar().setVisible(True)
         self.ctrl_widget.setVisible(True)
         log("[ui] exit fullscreen")
+
+    # ── 播放画面分离 / 合回（v1.5.5） ──
+    def _toggle_detach(self):
+        if self._video_detached:
+            self._reattach_video()
+        else:
+            self._detach_video()
+
+    def _detach_video(self):
+        if not self.player:
+            return
+        win = DetachedVideoWindow(self._reattach_video)
+        win.show()
+        if not self.player.set_video_widget(win.video):
+            win.close()
+            self.statusBar().showMessage("分离画面失败（播放器不支持切换）")
+            return
+        self._video_window = win
+        self._detached_video = win.video
+        self._video_detached = True
+        self.btn_detach.setText("合回画面")
+        self.statusBar().showMessage("播放画面已分离，可拖动、改大小；关掉该窗口即合回")
+        log("[ui] video detached")
+
+    def _reattach_video(self):
+        if not self._video_detached:
+            return
+        # 先改标志再关窗口：关窗口会回调本方法，标志已是 False 不会递归。
+        self._video_detached = False
+        if self.player:
+            self.player.set_video_widget(self.video_widget)
+        if self._video_window is not None:
+            w, self._video_window = self._video_window, None
+            try:
+                w.close()
+            except Exception:
+                pass
+        self._detached_video = None
+        self.btn_detach.setText("分离画面")
+        self.statusBar().showMessage("播放画面已合回主窗口")
+        log("[ui] video reattached")
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_F11:
@@ -1868,10 +2330,23 @@ class MainWindow(QMainWindow):
         if d:
             self.cache_edit.setText(d)
 
+    def _browse_local(self):
+        d = QFileDialog.getExistingDirectory(self, "选择本地歌曲目录", self.local_edit.text())
+        if d:
+            self.local_edit.setText(d)
+
     def _save_settings(self):
         self.cfg["cache_dir"] = self.cache_edit.text().strip() or self.cfg["cache_dir"]
+        if _IS_DARWIN and hasattr(self, "local_edit"):
+            self.cfg["local_dir"] = self.local_edit.text().strip()
         self.cfg["resolution"] = self.res_combo.currentText()
         self.cfg["channel_mode"] = self.chan_combo.currentText()
+        # v1.5.5：皮肤与自动随机播放开关（皮肤换选时已立即生效+保存，这里再兜底存一次）
+        if hasattr(self, "skin_combo"):
+            self.cfg["skin"] = self.skin_combo.currentText()
+            self._apply_skin(self.cfg["skin"])
+        if hasattr(self, "auto_random_check"):
+            self.cfg["auto_random"] = bool(self.auto_random_check.isChecked())
         save_config(self.cfg)
         os.makedirs(self.cfg["cache_dir"], exist_ok=True)
         if self.player and self.controller.current:
@@ -1880,6 +2355,13 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.controller.shutting_down = True
+        # v1.5.5：分离的播放画面窗口随主窗口一起关掉
+        if self._video_window is not None:
+            try:
+                self._video_window.close()
+            except Exception:
+                pass
+            self._video_window = None
         # 保存窗口几何 + 续播状态（当前歌曲/进度/已点列表）
         try:
             if not self._is_fullscreen:
@@ -1983,6 +2465,86 @@ def run_selftest():
         slog(f"FAIL counts singers={n_singers} search={n_search} singer_songs={n_singer_songs}")
         return finish(1)
     slog(f"counts OK singers={n_singers} search={n_search} singer_songs={n_singer_songs}")
+
+    # 3f) 歌手分类（v1.5.5）：各分类有结果、总数与列表一致、未知分类回退到全部
+    try:
+        n_hot = db.count_singers("", "hot")
+        n_hkm = db.count_singers("", "hk_m")
+        n_hkf = db.count_singers("", "hk_f")
+        n_other = db.count_singers("", "other")
+        assert n_hot > 1000 and n_hkm > 1000 and n_hkf > 1000 and n_other > 1000, (
+            f"cat counts hot={n_hot} hk_m={n_hkm} hk_f={n_hkf} other={n_other}"
+        )
+        hk = db.singers("", 0, 3, "hk_m")
+        assert hk, "hk_m singers empty"
+        assert db.count_singers("周杰伦", "hk_m") >= 1, "周杰伦不在港台男"
+        assert db.count_singers("", "bogus") == db.count_singers(""), "unknown category must fall back to all"
+        assert db.singers("", 0, 1, "bogus")[0]["id"] == db.singers("", 0, 1)[0]["id"]
+        slog(f"singer categories OK hot={n_hot} hk_m={n_hkm} hk_f={n_hkf} other={n_other} first_hk_m={hk[0]['name']}")
+    except Exception as e:
+        slog(f"FAIL singer categories {type(e).__name__}: {e}")
+        return finish(1)
+
+    # 3g) 已点历史往返（v1.5.5：临时 HISTORY_PATH，不动用户真实 history）
+    try:
+        import tempfile
+
+        tmpd = tempfile.mkdtemp(prefix="hist_selftest_")
+        _old_hist = HISTORY_PATH
+        globals()["HISTORY_PATH"] = os.path.join(tmpd, "played_history.json")
+        try:
+            ctl = Controller(cfg)
+            assert ctl.pick_random_history() is None, "empty history must pick None"
+            ctl.record_played(song)
+            song2 = db.search_songs("后来", 0, 1)[0]
+            ctl.record_played(song2)
+            ctl.record_played(song)  # 重复记一次：去重后仍 2 首，song 回到最前
+            assert len(ctl.played_history) == 2, f"history len={len(ctl.played_history)}"
+            assert ctl.played_history[0]["id"] == song["id"]
+            assert ctl.pick_random_history(exclude_id=song["id"])["id"] == song2["id"]
+            ctl2 = Controller(cfg)
+            assert len(ctl2.played_history) == 2 and ctl2.played_history[0]["id"] == song["id"], "history not persisted"
+        finally:
+            globals()["HISTORY_PATH"] = _old_hist
+            shutil.rmtree(tmpd, ignore_errors=True)
+        slog("played history roundtrip OK")
+    except Exception as e:
+        slog(f"FAIL played history {type(e).__name__}: {e}")
+        return finish(1)
+
+    # 3h) 皮肤（v1.5.5：至少 3 套，样式表无残留占位符）
+    try:
+        assert len(SKIN_NAMES) >= 3, f"skins={SKIN_NAMES}"
+        for _name in SKIN_NAMES:
+            _css = skin_stylesheet(_name)
+            assert "@" not in _css, f"skin {_name} has leftover placeholder"
+            assert skin_tokens(_name)["ACCENT"] in _css
+        slog(f"skins OK {SKIN_NAMES}")
+    except Exception as e:
+        slog(f"FAIL skins {type(e).__name__}: {e}")
+        return finish(1)
+
+    # 3e) 本地曲库（mac v1.1：临时目录建两个假文件扫一遍，不碰真实 T7 与 local.db）
+    try:
+        import tempfile
+
+        tmpd = tempfile.mkdtemp(prefix="local_selftest_")
+        scan_dir = os.path.join(tmpd, "songs")
+        os.makedirs(scan_dir)
+        for _name in ("一路向北.mkv", "周杰伦 - 东风破.mp4"):
+            with open(os.path.join(scan_dir, _name), "wb") as f:
+                f.write(b"\x00" * 1024)
+        lib = core.LocalLibrary(tmpd, logger=log)
+        added, removed, total = lib.scan(scan_dir)
+        assert (added, removed, total) == (2, 0, 2), f"scan got {(added, removed, total)}"
+        hits = lib.search("东风破", 0, 5)
+        assert len(hits) == 1 and hits[0]["singer"] == "周杰伦" and hits[0]["id"].startswith("local:"), f"search got {hits}"
+        assert lib.count_all() == 2 and lib.count_search("向北") == 1
+        shutil.rmtree(tmpd, ignore_errors=True)
+        slog("local library scan/search OK")
+    except Exception as e:
+        slog(f"FAIL local library {type(e).__name__}: {e}")
+        return finish(1)
 
     # 3c) 状态持久化往返（v1.1：写 state.json 再读回比对，不动用户真实状态则用临时控制器逻辑）
     try:

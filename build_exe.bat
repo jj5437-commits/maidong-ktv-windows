@@ -66,11 +66,11 @@ if exist icon.png set ICONARGS=%ICONARGS% --add-data "icon.png;."
 if not exist icon.ico echo NOTE: icon.ico not found, building without EXE icon.
 
 echo [3/4] Building EXE with PyInstaller (onefile, runtime-tmpdir under ProgramData)...
-python -m PyInstaller --noconfirm --onefile --windowed --name MaidongKTV-Win-v1.5.4 --runtime-tmpdir C:\ProgramData\MaidongKTVWin --add-binary mpv-2.dll;. %DLLBINARGS% --add-data LICENSE.txt;. %ICONARGS% --hidden-import mpv maidong_win.py
+python -m PyInstaller --noconfirm --onefile --windowed --name MaidongKTV-Win-v1.5.5 --runtime-tmpdir C:\ProgramData\MaidongKTVWin --add-binary mpv-2.dll;. %DLLBINARGS% --add-data LICENSE.txt;. %ICONARGS% --hidden-import mpv maidong_win.py
 if errorlevel 1 goto :fail
 
 echo [4/4] Running selftest...
-dist\MaidongKTV-Win-v1.5.4.exe --selftest
+dist\MaidongKTV-Win-v1.5.5.exe --selftest
 echo Selftest exit code: %ERRORLEVEL%
 echo Log: %LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log
 goto :eof

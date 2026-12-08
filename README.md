@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/jj5437-commits/maidong-ktv-windows?label=最新版)](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest)
 [![下载](https://img.shields.io/github/downloads/jj5437-commits/maidong-ktv-windows/total?label=下载量)](https://github.com/jj5437-commits/maidong-ktv-windows/releases)
 
-[⬇️ 下载 Windows 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.4) · [⬇️ 下载 macOS 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/mac-v1.0) · [原项目（安卓电视版）](https://github.com/ktv668899/maidong-ktv)
+[⬇️ 下载 Windows 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.5) · [⬇️ 下载 macOS 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/mac-v1.0) · [原项目（安卓电视版）](https://github.com/ktv668899/maidong-ktv)
 
 </div>
 
@@ -22,6 +22,10 @@
 - **原唱 / 伴唱切换**：双音轨歌曲自动切轨；单音轨按声道切换（设置里可改声道模式）
 - **全屏播放**：控制条「全屏」按钮 / F11 / 双击画面切换，Esc 退出；控制条鼠标静止自动隐藏
 - **续播**：已点列表与播放进度自动保存，每次打开从上次歌曲和进度继续
+- **闲置自动随机播放**：没人点歌、当前也没在播时，闲置 60 秒后自动从已点过的歌曲里随机播一首（设置里可关；一点歌立刻切过去，不抢正在播的歌）
+- **皮肤**：深色金 / 浅色 / 护眼绿 / 深蓝四套，设置里切换，立即生效
+- **歌手分类**：歌手页签可按港台男 / 港台女 / 内地男 / 内地女 / 组合 / 外国 / 热门 / 其他·未分类筛选，热门主流按热度排在前面
+- **播放画面分离**：控制条「分离画面」可把视频画面独立成悬浮窗口（可拖动、改大小），关掉即合回主窗口
 - **歌词同步**：同名 `.lrc` 文件放进歌曲缓存目录即可同步显示（MV 画面自带字幕）
 - **深色 KTV 风界面**：仿安卓电视版布局，大字号列表，右侧歌词 + 已点列表常驻
 
@@ -29,13 +33,13 @@
 
 ### Windows
 
-1. 到 [Windows v1.5.4 发布页](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.4) 下载 `麦动KTV-Windows版-v1.5.4.exe`
+1. 到 [Windows v1.5.5 发布页](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.5) 下载 `麦动KTV-Windows版-v1.5.5.exe`
 2. 双击运行。首次启动会提示下载曲库（约 430MB，解压后约 1GB，
    存 `%LOCALAPPDATA%\MaidongKTVWin\`）
 3. 搜歌 → 点歌 → 开唱
 
 > 歌曲缓存默认在 `%LOCALAPPDATA%\MaidongKTVWin\cloud-song\`，设置里可改目录。
-> 自测：`麦动KTV-Windows版-v1.5.4.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
+> 自测：`麦动KTV-Windows版-v1.5.5.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
 
 ### macOS（Apple Silicon）
 
@@ -50,6 +54,13 @@
 > 源站协议变更时需更新取址配置（见 `maidong_core.py` 顶部常量）。
 
 ## 📝 更新记录
+
+**v1.5.5**：闲置自动随机播放已点歌曲（无人点歌时 60 秒后随机播一首已点过的歌，
+一点歌立刻切过去）；界面加四套皮肤（深色金/浅色/护眼绿/深蓝，设置里切换）；
+歌手页签加分类筛选（港台男/港台女/内地男/内地女/组合/外国/热门/其他·未分类，
+按 singers 表真实的 area/type 字段分，热门按热度排前面，库里没有“网络歌手”
+标签、分不出的进“其他·未分类”）；播放画面可分离成独立悬浮窗口（可拖动、
+改大小，关掉即合回）。只加功能，解密 / 打包 / 大屏布局 / 搜歌提速逻辑未改。
 
 **v1.0（macOS 版）**：macOS 版（Apple Silicon，M4 实测），独立编号从 v1.0 起
 （功能与 Windows v1.5.4 对齐）。数据目录改为

@@ -25,7 +25,7 @@ from urllib.parse import quote, urlparse
 import requests
 
 APP_NAME = "MaidongKTVWin"
-APP_VERSION = "1.5.4"
+APP_VERSION = "1.5.5"
 
 # ── 曲库同步（MuseDbSync.kt 镜像） ──────────────────────────────
 RSA_PUB_B64 = (
@@ -506,6 +506,42 @@ def _row_to_song(row):
     }
 
 
+# ── 歌手分类（v1.5.5） ──────────────────────────────────────────
+# 数据依据（2026-12-08 飞牛 muse.db 实测，138610 位歌手）：
+# singers 表确有 area（地区）与 type（性别/组合）两个字段，可直接用作分类条件，
+# 无需猜歌手籍贯。实测分布：area 大陆 98474 / 外国 24430 / 中国 5662（全是组合）
+# / 港台 4788 / 空 5256；type 男 61131 / 女 42136 / 组合 10191 / 歌星 5380
+# / 空 19772。tags_str 里没有任何含“网络/网红”的标签（LIKE 查询均为 0），
+# 库里不存在“网络歌手”这个官方标签——因此“其他/未分类”一类按规则定义：
+# 库里没给地区或性别的歌手（type 不在 男/女/组合，或 area 为空），这类歌手
+# 按热度排在最后；它不是真正的“网络歌手”标签，分不出的绝不硬分。
+# 各分类是独立筛选条件而非互斥分区（例如外国组合同时属于“组合”与“外国”，
+# 外国歌星同时属于“外国”与“其他/未分类”），界面按分类名展示，不宣称分区。
+# 热度：hot_score 全库 >0；>=100000 的 1904 位（含周杰伦 10324570、张学友
+# 20789865 等），其中 120 位为 INT_MAX（2147483647）哨兵值；列表在所有分类
+# 下仍按 hot_score DESC 排，热门主流永远在前面。
+SINGER_CATEGORIES = [
+    ("all", "全部歌手", ""),
+    ("hot", "热门歌手", "sg.hot_score >= 100000"),
+    ("hk_m", "港台男", "sg.area='港台' AND sg.type='男'"),
+    ("hk_f", "港台女", "sg.area='港台' AND sg.type='女'"),
+    ("cn_m", "内地男", "sg.area='大陆' AND sg.type='男'"),
+    ("cn_f", "内地女", "sg.area='大陆' AND sg.type='女'"),
+    ("group", "组合", "sg.type='组合'"),
+    ("foreign", "外国歌手", "sg.area='外国'"),
+    ("other", "其他·未分类", "(sg.type NOT IN ('男','女','组合') OR sg.area='')"),
+]
+SINGER_CATEGORY_KEYS = [k for k, _l, _c in SINGER_CATEGORIES]
+
+
+def _singer_category_condition(category):
+    """分类对应的 SQL 条件（拼在 WHERE 后，含前导 AND；未知分类按全部处理）。"""
+    for _k, _l, _cond in SINGER_CATEGORIES:
+        if _k == category and _cond:
+            return " AND " + _cond
+    return ""
+
+
 class MuseDb:
     # v1.5.4：一次建好的查询索引（建在 muse.db 文件本身；曲库同步换新库后按
     # db_version 重新建一次，见 ensure_perf_indexes）。
@@ -694,14 +730,15 @@ class MuseDb:
             (playlist_id,),
         )
 
-    def count_singers(self, keyword):
+    def count_singers(self, keyword, category="all"):
         q = (keyword or "").strip()
         args = []
         cond = ""
         if q:
             cond = " AND " + _text_condition(q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args)
+        cond += _singer_category_condition(category)
         return self._cached_count(
-            ("singers", q),
+            ("singers", q, category),
             "SELECT COUNT(*) FROM singers sg "
             "WHERE sg.deleted_at IS NULL AND sg.name IS NOT NULL AND sg.name<>'' "
             f"{cond}",
@@ -804,9 +841,11 @@ class MuseDb:
         )
         return rows[0] if rows else None
 
-    # ── 歌手列表（v1.1 新增） ──
-    def singers(self, keyword, offset, limit):
-        """歌手列表：可按名字/拼音首字母/全拼搜索，空关键字按热度列全部（过滤空名）。"""
+    # ── 歌手列表（v1.1 新增；v1.5.5 加分类筛选） ──
+    def singers(self, keyword, offset, limit, category="all"):
+        """歌手列表：可按名字/拼音首字母/全拼搜索，空关键字按热度列全部（过滤空名）。
+        category 见 core.SINGER_CATEGORIES（全部/热门/港台男/港台女/内地男/
+        内地女/组合/外国/其他·未分类）；所有分类下均按热度降序，热门在前。"""
         if not self.open():
             return []
         q = (keyword or "").strip()
@@ -814,6 +853,7 @@ class MuseDb:
         cond = ""
         if q:
             cond = " AND " + _text_condition(q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args)
+        cond += _singer_category_condition(category)
         args += [limit, offset]
         with self._lock:
             try:
@@ -852,6 +892,191 @@ class MuseDb:
             f"{RECOMMEND_ORDER} LIMIT ? OFFSET ?",
             (singer_id, limit, offset),
         )
+
+
+# ────────────────────────── 本地曲库（mac v1.1 新增） ──────────────────────────
+# 独立存储 local.db，绝不动官方 muse.db（官方库每次同步整库覆盖，
+# 本地歌没有官方编号也塞不进去）。目前只接 Mac 端 T7 上的周杰伦 MV；
+# Windows 端代码共用但不展示本地页签（见 maidong_win.py）。
+
+LOCAL_MEDIA_EXTS = {".mp4", ".mkv", ".avi", ".flv", ".mp3", ".flac", ".wav", ".m4v", ".mov"}
+LOCAL_ID_PREFIX = "local:"
+
+
+def local_song_id(path):
+    return LOCAL_ID_PREFIX + hashlib.md5(os.path.abspath(path).encode("utf-8")).hexdigest()[:16]
+
+
+def _parse_local_name(stem, default_singer="周杰伦"):
+    """文件名拆歌手/歌名：'歌手 - 歌名' / '歌手－歌名' 拆分，否则默认歌手。"""
+    for sep in (" - ", "－", "–"):
+        if sep in stem:
+            singer, title = stem.split(sep, 1)
+            singer, title = singer.strip(), title.strip()
+            if singer and title:
+                return singer, title
+    return default_singer, stem.strip()
+
+
+class LocalLibrary:
+    """本地歌曲库：扫描指定目录的媒体文件，存独立 local.db。"""
+
+    def __init__(self, data_dir, logger=None):
+        self.data_dir = data_dir
+        self.logger = logger
+        self.db_path = os.path.join(data_dir, "local.db")
+        self._lock = threading.Lock()
+
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS local_songs ("
+            "id TEXT PRIMARY KEY, title TEXT, singer TEXT, lang TEXT, "
+            "path TEXT UNIQUE, ext TEXT, size INTEGER, added_at INTEGER)"
+        )
+        conn.commit()
+        return conn
+
+    def scan(self, directory, default_singer="周杰伦"):
+        """全量同步指定目录：新增入库、已删文件清掉。返回 (added, removed, total)。"""
+        directory = os.path.abspath(directory or "")
+        found = {}
+        if directory and os.path.isdir(directory):
+            for root, dirs, files in os.walk(directory):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                for name in files:
+                    if name.startswith(".") or name.startswith("._"):
+                        continue
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext not in LOCAL_MEDIA_EXTS:
+                        continue
+                    path = os.path.join(root, name)
+                    try:
+                        size = os.path.getsize(path)
+                    except OSError:
+                        continue
+                    singer, title = _parse_local_name(os.path.splitext(name)[0], default_singer)
+                    found[path] = {
+                        "id": local_song_id(path),
+                        "title": title,
+                        "singer": singer,
+                        "lang": "本地",
+                        "path": path,
+                        "ext": ext,
+                        "size": size,
+                    }
+        with self._lock:
+            conn = self._connect()
+            try:
+                old_paths = {r[0] for r in conn.execute("SELECT path FROM local_songs").fetchall()}
+                new_paths = set(found)
+                removed = len(old_paths - new_paths)
+                if new_paths:
+                    conn.execute(
+                        "DELETE FROM local_songs WHERE path NOT IN (%s)" % ",".join("?" * len(new_paths)),
+                        list(new_paths),
+                    )
+                else:
+                    conn.execute("DELETE FROM local_songs")
+                now = int(time.time())
+                added = 0
+                for path, row in found.items():
+                    if path not in old_paths:
+                        conn.execute(
+                            "INSERT INTO local_songs (id, title, singer, lang, path, ext, size, added_at) "
+                            "VALUES (?,?,?,?,?,?,?,?)",
+                            (row["id"], row["title"], row["singer"], row["lang"],
+                             path, row["ext"], row["size"], now),
+                        )
+                        added += 1
+                conn.commit()
+                total = conn.execute("SELECT COUNT(*) FROM local_songs").fetchone()[0]
+            finally:
+                conn.close()
+        log_line(self.logger, f"[local] scan dir={directory} added={added} removed={removed} total={total}")
+        return added, removed, total
+
+    @staticmethod
+    def _row_to_song(row):
+        _id, title, singer, lang, path, ext, size = row
+        return {
+            "id": _id,
+            "title": title or "",
+            "pinyin": "",
+            "pinyinFull": "",
+            "language": lang or "",
+            "filename": os.path.basename(path or ""),
+            "dbPath": "",
+            "accomp": 0,
+            "hotScore": 0,
+            "localHotScore": 0,
+            "lyrics": "",
+            "original": "",
+            "oModeChannels": "",
+            "singer": singer or "",
+            "musicno": "",
+            "localPath": path or "",
+        }
+
+    def _query(self, sql, args=()):
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(sql, args).fetchall()
+            except sqlite3.Error:
+                return []
+            finally:
+                conn.close()
+        return [self._row_to_song(r) for r in rows]
+
+    def _count(self, sql, args=()):
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(sql, args).fetchone()
+                return int(row[0]) if row else 0
+            except sqlite3.Error:
+                return 0
+            finally:
+                conn.close()
+
+    def count_all(self):
+        return self._count("SELECT COUNT(*) FROM local_songs")
+
+    def list_all(self, offset, limit):
+        return self._query(
+            "SELECT id, title, singer, lang, path, ext, size FROM local_songs "
+            "ORDER BY title ASC LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+
+    def count_search(self, keyword):
+        q = (keyword or "").strip()
+        if not q:
+            return self.count_all()
+        pat = f"%{q}%"
+        return self._count(
+            "SELECT COUNT(*) FROM local_songs WHERE title LIKE ? OR singer LIKE ?",
+            (pat, pat),
+        )
+
+    def search(self, keyword, offset, limit):
+        q = (keyword or "").strip()
+        if not q:
+            return self.list_all(offset, limit)
+        pat = f"%{q}%"
+        return self._query(
+            "SELECT id, title, singer, lang, path, ext, size FROM local_songs "
+            "WHERE title LIKE ? OR singer LIKE ? ORDER BY title ASC LIMIT ? OFFSET ?",
+            (pat, pat, limit, offset),
+        )
+
+    def song_by_id(self, song_id):
+        rows = self._query(
+            "SELECT id, title, singer, lang, path, ext, size FROM local_songs WHERE id=? LIMIT 1",
+            (song_id,),
+        )
+        return rows[0] if rows else None
 
 
 # ────────────────────────── 歌曲下载 ──────────────────────────
