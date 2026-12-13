@@ -1120,6 +1120,191 @@ class MuseDb:
         )
 
 
+# ────────────────────────── 本地曲库（mac v1.1 新增） ──────────────────────────
+# 独立存储 local.db，绝不动官方 muse.db（官方库每次同步整库覆盖，
+# 本地歌没有官方编号也塞不进去）。目前只接 Mac 端本地 MV 文件夹；
+# Windows 端代码共用但不展示本地页签（见 maidong_win.py）。
+
+LOCAL_MEDIA_EXTS = {".mp4", ".mkv", ".avi", ".flv", ".mp3", ".flac", ".wav", ".m4v", ".mov"}
+LOCAL_ID_PREFIX = "local:"
+
+
+def local_song_id(path):
+    return LOCAL_ID_PREFIX + hashlib.md5(os.path.abspath(path).encode("utf-8")).hexdigest()[:16]
+
+
+def _parse_local_name(stem, default_singer="周杰伦"):
+    """文件名拆歌手/歌名：'歌手 - 歌名' / '歌手－歌名' 拆分，否则默认歌手。"""
+    for sep in (" - ", "－", "–"):
+        if sep in stem:
+            singer, title = stem.split(sep, 1)
+            singer, title = singer.strip(), title.strip()
+            if singer and title:
+                return singer, title
+    return default_singer, stem.strip()
+
+
+class LocalLibrary:
+    """本地歌曲库：扫描指定目录的媒体文件，存独立 local.db。"""
+
+    def __init__(self, data_dir, logger=None):
+        self.data_dir = data_dir
+        self.logger = logger
+        self.db_path = os.path.join(data_dir, "local.db")
+        self._lock = threading.Lock()
+
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS local_songs ("
+            "id TEXT PRIMARY KEY, title TEXT, singer TEXT, lang TEXT, "
+            "path TEXT UNIQUE, ext TEXT, size INTEGER, added_at INTEGER)"
+        )
+        conn.commit()
+        return conn
+
+    def scan(self, directory, default_singer="周杰伦"):
+        """全量同步指定目录：新增入库、已删文件清掉。返回 (added, removed, total)。"""
+        directory = os.path.abspath(directory or "")
+        found = {}
+        if directory and os.path.isdir(directory):
+            for root, dirs, files in os.walk(directory):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                for name in files:
+                    if name.startswith(".") or name.startswith("._"):
+                        continue
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext not in LOCAL_MEDIA_EXTS:
+                        continue
+                    path = os.path.join(root, name)
+                    try:
+                        size = os.path.getsize(path)
+                    except OSError:
+                        continue
+                    singer, title = _parse_local_name(os.path.splitext(name)[0], default_singer)
+                    found[path] = {
+                        "id": local_song_id(path),
+                        "title": title,
+                        "singer": singer,
+                        "lang": "本地",
+                        "path": path,
+                        "ext": ext,
+                        "size": size,
+                    }
+        with self._lock:
+            conn = self._connect()
+            try:
+                old_paths = {r[0] for r in conn.execute("SELECT path FROM local_songs").fetchall()}
+                new_paths = set(found)
+                removed = len(old_paths - new_paths)
+                if new_paths:
+                    conn.execute(
+                        "DELETE FROM local_songs WHERE path NOT IN (%s)" % ",".join("?" * len(new_paths)),
+                        list(new_paths),
+                    )
+                else:
+                    conn.execute("DELETE FROM local_songs")
+                now = int(time.time())
+                added = 0
+                for path, row in found.items():
+                    if path not in old_paths:
+                        conn.execute(
+                            "INSERT INTO local_songs (id, title, singer, lang, path, ext, size, added_at) "
+                            "VALUES (?,?,?,?,?,?,?,?)",
+                            (row["id"], row["title"], row["singer"], row["lang"],
+                             path, row["ext"], row["size"], now),
+                        )
+                        added += 1
+                conn.commit()
+                total = conn.execute("SELECT COUNT(*) FROM local_songs").fetchone()[0]
+            finally:
+                conn.close()
+        log_line(self.logger, f"[local] scan dir={directory} added={added} removed={removed} total={total}")
+        return added, removed, total
+
+    @staticmethod
+    def _row_to_song(row):
+        _id, title, singer, lang, path, ext, size = row
+        return {
+            "id": _id,
+            "title": title or "",
+            "pinyin": "",
+            "pinyinFull": "",
+            "language": lang or "",
+            "filename": os.path.basename(path or ""),
+            "dbPath": "",
+            "accomp": 0,
+            "hotScore": 0,
+            "localHotScore": 0,
+            "lyrics": "",
+            "original": "",
+            "oModeChannels": "",
+            "singer": singer or "",
+            "musicno": "",
+            "localPath": path or "",
+        }
+
+    def _query(self, sql, args=()):
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(sql, args).fetchall()
+            except sqlite3.Error:
+                return []
+            finally:
+                conn.close()
+        return [self._row_to_song(r) for r in rows]
+
+    def _count(self, sql, args=()):
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(sql, args).fetchone()
+                return int(row[0]) if row else 0
+            except sqlite3.Error:
+                return 0
+            finally:
+                conn.close()
+
+    def count_all(self):
+        return self._count("SELECT COUNT(*) FROM local_songs")
+
+    def list_all(self, offset, limit):
+        return self._query(
+            "SELECT id, title, singer, lang, path, ext, size FROM local_songs "
+            "ORDER BY title ASC LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+
+    def count_search(self, keyword):
+        q = (keyword or "").strip()
+        if not q:
+            return self.count_all()
+        pat = f"%{q}%"
+        return self._count(
+            "SELECT COUNT(*) FROM local_songs WHERE title LIKE ? OR singer LIKE ?",
+            (pat, pat),
+        )
+
+    def search(self, keyword, offset, limit):
+        q = (keyword or "").strip()
+        if not q:
+            return self.list_all(offset, limit)
+        pat = f"%{q}%"
+        return self._query(
+            "SELECT id, title, singer, lang, path, ext, size FROM local_songs "
+            "WHERE title LIKE ? OR singer LIKE ? ORDER BY title ASC LIMIT ? OFFSET ?",
+            (pat, pat, limit, offset),
+        )
+
+    def song_by_id(self, song_id):
+        rows = self._query(
+            "SELECT id, title, singer, lang, path, ext, size FROM local_songs WHERE id=? LIMIT 1",
+            (song_id,),
+        )
+        return rows[0] if rows else None
+
+
 # ────────────────────────── 歌曲下载 ──────────────────────────
 
 def download_song(url, dest_path, on_progress=None, logger=None):

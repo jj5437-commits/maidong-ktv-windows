@@ -23,7 +23,8 @@ import time
 # 留给 Player 初始化时报（带平台指引）。
 _IS_DARWIN = sys.platform == "darwin"
 # macOS 版独立编号：从 v1.0 起（功能与 Windows v1.5.4 对齐，版本号不跟 Windows 走）。
-MAC_VERSION = "1.1"
+# v1.1：新增本地曲库（本地 MV 文件夹）。
+MAC_VERSION = "1.2"
 
 
 def _preload_libmpv(base):
@@ -124,6 +125,8 @@ def load_config():
         # v1.5.5：界面皮肤（深色金/浅色/护眼绿/深蓝）与闲置自动随机播放开关
         "skin": "深色金",
         "auto_random": True,
+        # mac v1.1：本地歌曲目录（设置里填自己的 MV 文件夹；Windows 端不用）
+        "local_dir": "",
     }
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -276,11 +279,13 @@ class Controller(QObject):
     catalog_progress = Signal(int, str)    # pct, detail
     catalog_done = Signal(bool, str)       # ok, message
     status_msg = Signal(str)
+    local_changed = Signal()               # mac v1.1：本地扫描完成
 
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
         self.db = core.MuseDb(os.path.join(DATA_DIR, "muse.db"))
+        self.local_lib = core.LocalLibrary(DATA_DIR, logger=log)
         self.catalog = core.CatalogSync(DATA_DIR, logger=log)
         self.resolver = core.SongUrlResolver(logger=log)
         self._lock = threading.Lock()
@@ -411,6 +416,9 @@ class Controller(QObject):
         return current, position
 
     def cache_path(self, song):
+        # mac v1.1：本地歌的“缓存路径”就是它自己的文件路径（原文件直读）
+        if (song.get("id") or "").startswith("local:"):
+            return song.get("localPath") or ""
         return os.path.join(self.cfg["cache_dir"], song.get("filename") or "")
 
     def is_cached(self, song):
@@ -525,6 +533,14 @@ class Controller(QObject):
 
     # ── 下载后播放（下载完成才交给播放器） ──
     def ensure_and_play(self, song):
+        # mac v1.1：本地歌不走下载，直接播原文件；外接盘没接上时只报状态不崩
+        if (song.get("id") or "").startswith("local:"):
+            path = song.get("localPath") or ""
+            if not path or not os.path.isfile(path):
+                self.status_msg.emit(f"本地文件不存在：{song.get('title', '')}，请在设置里重新扫描")
+                return
+            self.play_now.emit({**song, "localPath": path})
+            return
         if self.is_cached(song):
             path = self.cache_path(song)
             if core.is_encrypted_ts(path):
@@ -553,6 +569,9 @@ class Controller(QObject):
     def _predownload_next(self):
         with self._lock:
             nxt = self.queue[0] if self.queue else None
+        # mac v1.1：本地歌不用预下载（原文件就在磁盘上）
+        if nxt and (nxt.get("id") or "").startswith("local:"):
+            return
         if nxt and not self.is_cached(nxt) and nxt["id"] not in self._downloading:
             threading.Thread(target=self._download_worker, args=(nxt, False), daemon=True).start()
 
@@ -634,6 +653,24 @@ class Controller(QObject):
         except Exception as e:
             log(f"[catalog] download failed {type(e).__name__}: {e}")
             self.catalog_done.emit(False, f"曲库下载失败：{e}")
+
+    # ── 本地曲库扫描（mac v1.1：后台线程，不卡界面） ──
+    def start_local_scan(self):
+        def _work():
+            d = (self.cfg.get("local_dir") or "").strip()
+            if not d:
+                self.status_msg.emit("未设置本地歌曲目录")
+                return
+            try:
+                added, removed, total = self.local_lib.scan(d)
+                self.status_msg.emit(f"本地曲库已更新：共 {total} 首（新增 {added}，移除 {removed}）")
+            except Exception as e:
+                log(f"[local] scan failed {type(e).__name__}: {e}")
+                self.status_msg.emit(f"本地扫描失败：{e}")
+                return
+            self.local_changed.emit()
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def check_catalog_update_async(self):
         threading.Thread(target=self._catalog_check_worker, daemon=True).start()
@@ -1075,6 +1112,18 @@ class Player:
     # ── 原唱/伴唱 ──
     def apply_vocal(self, song):
         """按安卓版逻辑：双音轨优先切轨，单音轨按 accomp/手动声道模式切声道。"""
+        # mac v1.1：本地 MV 只有单条音轨（实测伊斯坦堡(KTV版) 仅 1 条 mp3
+        # 单声道），原唱/伴唱切换无效，强制立体声直通，避免声道模式误 pan。
+        if (song or {}).get("id", "").startswith("local:"):
+            try:
+                if _IS_DARWIN:
+                    self._mpv_call(lambda: self.mpv.command("set", "af", ""), "set af (local)")
+                else:
+                    self.mpv.af = ""
+            except Exception:
+                pass
+            log("[player] local song: vocal switch N/A, stereo passthrough")
+            return
         cfg = self.controller.cfg
         original = bool(cfg.get("vocal_original", True))
         mode = cfg.get("channel_mode", "自动")
@@ -1388,6 +1437,9 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_category_tab(), "分类")
         self.tabs.addTab(self._build_singer_tab(), "歌手")
         self.tabs.addTab(self._build_search_tab(), "搜索")
+        # mac v1.1：本地曲库页签（只在 macOS 显示，Windows 行为不变）
+        if _IS_DARWIN:
+            self.tabs.addTab(self._build_local_tab(), "本地")
         self.tabs.addTab(self._build_settings_tab(), "设置")
         self.tabs.addTab(self._build_about_tab(), "关于")
 
@@ -1517,6 +1569,176 @@ class MainWindow(QMainWindow):
         box.addLayout(row2)
         return w
 
+    # ── 本地曲库页签（mac v1.1） ──
+    def _build_local_tab(self):
+        w = QWidget()
+        box = QVBoxLayout(w)
+        row = QHBoxLayout()
+        self.local_search = QLineEdit()
+        self.local_search.setPlaceholderText("在本地歌曲里搜歌名 / 歌手，回车搜索")
+        self.local_search.returnPressed.connect(lambda: self._do_local_search(0))
+        b = QPushButton("搜索")
+        b.clicked.connect(lambda: self._do_local_search(0))
+        b_scan = QPushButton("重新扫描")
+        b_scan.clicked.connect(self._rescan_local)
+        row.addWidget(self.local_search, 1)
+        row.addWidget(b)
+        row.addWidget(b_scan)
+        box.addLayout(row)
+        self.local_info_label = QLabel("本地曲库：—")
+        box.addWidget(self.local_info_label)
+        self.local_table = SongTable(self._order, self.controller.play_immediately)
+        box.addWidget(self.local_table, 1)
+        row2 = QHBoxLayout()
+        b1 = QPushButton("点歌")
+        b1.clicked.connect(lambda: self.local_table.selected_song() and self._order(self.local_table.selected_song()))
+        b2 = QPushButton("立即播放")
+        b2.clicked.connect(lambda: self.local_table.selected_song() and self.controller.play_immediately(self.local_table.selected_song()))
+        self.local_page = 0
+        prev_b = QPushButton("上一页")
+        prev_b.clicked.connect(lambda: self._do_local_search(self.local_page - 1))
+        next_b = QPushButton("下一页")
+        next_b.clicked.connect(lambda: self._do_local_search(self.local_page + 1))
+        self.local_page_label = QLabel("")
+        row2.addWidget(b1)
+        row2.addWidget(b2)
+        row2.addStretch(1)
+        row2.addWidget(prev_b)
+        row2.addWidget(self.local_page_label)
+        row2.addWidget(next_b)
+        box.addLayout(row2)
+        return w
+
+    def _do_local_search(self, page):
+        if page < 0:
+            return
+        kw = self.local_search.text().strip()
+        if kw:
+            songs = self.controller.local_lib.search(kw, page * PAGE_SIZE, PAGE_SIZE)
+            total = self.controller.local_lib.count_search(kw)
+        else:
+            songs = self.controller.local_lib.list_all(page * PAGE_SIZE, PAGE_SIZE)
+            total = self.controller.local_lib.count_all()
+        if not songs and page > 0:
+            return
+        self.local_page = page
+        self.local_table.set_songs(songs)
+        self.local_page_label.setText(f"{page_label_text(page, total)}（共 {total} 首）")
+        self._refresh_local_label()
+
+    def _refresh_local_label(self):
+        n = self.controller.local_lib.count_all()
+        d = (self.cfg.get("local_dir") or "").strip()
+        self.local_info_label.setText(f"本地曲库：{n} 首　目录：{d or '未设置'}")
+
+    def _rescan_local(self):
+        self.statusBar().showMessage("正在扫描本地歌曲…")
+        self.controller.start_local_scan()
+
+    def _on_local_changed(self):
+        self._refresh_local_label()
+        self._do_local_search(0)
+
+    def _build_category_tab(self):
+        w = QWidget()
+        box = QHBoxLayout(w)
+        left = QVBoxLayout()
+        left.addWidget(QLabel("语种"))
+        self.lang_list = QListWidget()
+        self.lang_list.currentTextChanged.connect(lambda _t: self._load_category(0))
+        left.addWidget(self.lang_list, 1)
+        left.addWidget(QLabel("歌单"))
+        self.playlist_list = QListWidget()
+        self.playlist_list.currentRowChanged.connect(lambda _r: self._load_playlist(0))
+        left.addWidget(self.playlist_list, 1)
+        box.addLayout(left, 1)
+        right = QVBoxLayout()
+        self.cat_table = SongTable(self._order, self.controller.play_immediately)
+        right.addWidget(self.cat_table, 1)
+        row = QHBoxLayout()
+        b1 = QPushButton("点歌")
+        b1.clicked.connect(lambda: self.cat_table.selected_song() and self._order(self.cat_table.selected_song()))
+        b2 = QPushButton("立即播放")
+        b2.clicked.connect(lambda: self.cat_table.selected_song() and self.controller.play_immediately(self.cat_table.selected_song()))
+        self.cat_page = 0
+        self.cat_mode = ("lang", None)
+        prev_b = QPushButton("上一页")
+        prev_b.clicked.connect(lambda: self._cat_page(-1))
+        next_b = QPushButton("下一页")
+        next_b.clicked.connect(lambda: self._cat_page(1))
+        self.cat_page_label = QLabel("")
+        row.addWidget(b1)
+        row.addWidget(b2)
+        row.addStretch(1)
+        row.addWidget(prev_b)
+        row.addWidget(self.cat_page_label)
+        row.addWidget(next_b)
+        right.addLayout(row)
+        box.addLayout(right, 3)
+        return w
+
+    def _build_singer_tab(self):
+        w = QWidget()
+        box = QHBoxLayout(w)
+        left = QVBoxLayout()
+        # v1.5.5：歌手分类筛选（港台男/港台女/内地男/内地女/组合/外国/
+        # 热门/其他·未分类；分类条件见 core.SINGER_CATEGORIES）
+        crow = QHBoxLayout()
+        crow.addWidget(QLabel("分类"))
+        self.singer_cat_combo = QComboBox()
+        self.singer_cat_combo.addItems([label for _k, label, _c in core.SINGER_CATEGORIES])
+        self.singer_cat_combo.currentIndexChanged.connect(lambda _i: self._load_singers(0))
+        crow.addWidget(self.singer_cat_combo, 1)
+        left.addLayout(crow)
+        srow = QHBoxLayout()
+        self.singer_search = QLineEdit()
+        self.singer_search.setPlaceholderText("搜歌手（名字/拼音首字母）")
+        self.singer_search.returnPressed.connect(lambda: self._load_singers(0))
+        sb = QPushButton("搜索")
+        sb.clicked.connect(lambda: self._load_singers(0))
+        srow.addWidget(self.singer_search, 1)
+        srow.addWidget(sb)
+        left.addLayout(srow)
+        self.singer_list = QListWidget()
+        self.singer_list.currentRowChanged.connect(lambda _r: self._load_singer_songs(0))
+        left.addWidget(self.singer_list, 1)
+        prow = QHBoxLayout()
+        sprev = QPushButton("上一页")
+        sprev.clicked.connect(lambda: self._load_singers(self.singer_page - 1))
+        snext = QPushButton("下一页")
+        snext.clicked.connect(lambda: self._load_singers(self.singer_page + 1))
+        self.singer_page_label = QLabel("")
+        prow.addWidget(sprev)
+        prow.addWidget(self.singer_page_label)
+        prow.addWidget(snext)
+        left.addLayout(prow)
+        box.addLayout(left, 1)
+        right = QVBoxLayout()
+        self.singer_table = SongTable(self._order, self.controller.play_immediately)
+        right.addWidget(self.singer_table, 1)
+        row = QHBoxLayout()
+        b1 = QPushButton("点歌")
+        b1.clicked.connect(lambda: self.singer_table.selected_song() and self._order(self.singer_table.selected_song()))
+        b2 = QPushButton("立即播放")
+        b2.clicked.connect(lambda: self.singer_table.selected_song() and self.controller.play_immediately(self.singer_table.selected_song()))
+        self.singer_song_page = 0
+        prev_b = QPushButton("上一页")
+        prev_b.clicked.connect(lambda: self._load_singer_songs(self.singer_song_page - 1))
+        next_b = QPushButton("下一页")
+        next_b.clicked.connect(lambda: self._load_singer_songs(self.singer_song_page + 1))
+        self.singer_song_page_label = QLabel("")
+        row.addWidget(b1)
+        row.addWidget(b2)
+        row.addStretch(1)
+        row.addWidget(prev_b)
+        row.addWidget(self.singer_song_page_label)
+        row.addWidget(next_b)
+        right.addLayout(row)
+        box.addLayout(right, 3)
+        self.singer_page = 0
+        self._singers = []
+        return w
+
     def _build_settings_tab(self):
         w = QWidget()
         box = QVBoxLayout(w)
@@ -1528,6 +1750,20 @@ class MainWindow(QMainWindow):
         b_browse.clicked.connect(self._browse_cache)
         row.addWidget(b_browse)
         box.addLayout(row)
+
+        # mac v1.1：本地歌曲目录（只在 macOS 显示）
+        if _IS_DARWIN:
+            row = QHBoxLayout()
+            row.addWidget(QLabel("本地歌曲目录"))
+            self.local_edit = QLineEdit(self.cfg.get("local_dir", ""))
+            row.addWidget(self.local_edit, 1)
+            b_browse_local = QPushButton("浏览…")
+            b_browse_local.clicked.connect(self._browse_local)
+            row.addWidget(b_browse_local)
+            b_rescan = QPushButton("重新扫描")
+            b_rescan.clicked.connect(self._rescan_local)
+            row.addWidget(b_rescan)
+            box.addLayout(row)
 
         row = QHBoxLayout()
         row.addWidget(QLabel("取址分辨率"))
@@ -1661,6 +1897,11 @@ class MainWindow(QMainWindow):
             self._load_languages()
             self._load_singers(0)
             self.controller.check_catalog_update_async()
+        # mac v1.1：本地曲库——先显示上次入库内容，再后台扫描同步
+        if _IS_DARWIN:
+            self.controller.local_changed.connect(self._on_local_changed)
+            self._do_local_search(0)
+            self.controller.start_local_scan()
         # v1.1：恢复已点列表并从上次歌曲/进度续播
         current, position = self.controller.restore_state()
         if current:
@@ -1822,6 +2063,11 @@ class MainWindow(QMainWindow):
 
     def _refresh_now(self):
         cur = self.controller.current
+        # mac v1.1：本地歌单音轨无原唱/伴唱切换，按钮置灰并提示
+        if hasattr(self, "btn_vocal"):
+            is_local = bool(cur and str(cur.get("id", "")).startswith("local:"))
+            self.btn_vocal.setEnabled(not is_local)
+            self.btn_vocal.setToolTip("本地 MV 为单音轨，无原唱/伴唱切换" if is_local else "")
         nxt = self.controller.queue[0] if self.controller.queue else None
         self.now_label.setText(
             f"正在播放：{cur.get('title', '')} - {cur.get('singer', '')}" if cur else "未播放"
@@ -1856,7 +2102,7 @@ class MainWindow(QMainWindow):
             self.player.apply_vocal(cur)
             # 续播 seek 只对恢复的那首歌生效：恢复后用户又点了别的歌时，
             # 旧进度绝不能套到新歌头上（mac v1.1 冒烟实测：190.2s 被误用于
-            # 新点的歌，随后一条 mpv 命令报 -12 失败、连播卡死）。
+            # 新点的本地歌，随后一条 mpv 命令报 -12 失败、连播卡死）。
             if self._pending_seek > 1 and cur.get("id") == self._pending_seek_song_id:
                 self.player.seek(self._pending_seek)
                 log(f"[player] resume seek to {self._pending_seek:.1f}s")
@@ -2125,8 +2371,15 @@ class MainWindow(QMainWindow):
         if d:
             self.cache_edit.setText(d)
 
+    def _browse_local(self):
+        d = QFileDialog.getExistingDirectory(self, "选择本地歌曲目录", self.local_edit.text())
+        if d:
+            self.local_edit.setText(d)
+
     def _save_settings(self):
         self.cfg["cache_dir"] = self.cache_edit.text().strip() or self.cfg["cache_dir"]
+        if _IS_DARWIN and hasattr(self, "local_edit"):
+            self.cfg["local_dir"] = self.local_edit.text().strip()
         self.cfg["resolution"] = self.res_combo.currentText()
         self.cfg["channel_mode"] = self.chan_combo.currentText()
         # v1.5.5：皮肤与自动随机播放开关（皮肤换选时已立即生效+保存，这里再兜底存一次）
@@ -2202,7 +2455,7 @@ def run_selftest():
         return finish(1)
     slog(f"catalog remote version={meta['version']}")
 
-    # 2) 本机曲库（缺失则下载，验证首次下载链路）
+    # 2) 本地曲库（缺失则下载，验证首次下载链路）
     db_path = os.path.join(DATA_DIR, "muse.db")
     if not os.path.exists(db_path):
         slog("local db missing, downloading...")
@@ -2324,6 +2577,28 @@ def run_selftest():
         slog(f"skins OK {SKIN_NAMES}")
     except Exception as e:
         slog(f"FAIL skins {type(e).__name__}: {e}")
+        return finish(1)
+
+    # 3e) 本地曲库（mac v1.1：临时目录建两个假文件扫一遍，不碰真实本地目录与 local.db）
+    try:
+        import tempfile
+
+        tmpd = tempfile.mkdtemp(prefix="local_selftest_")
+        scan_dir = os.path.join(tmpd, "songs")
+        os.makedirs(scan_dir)
+        for _name in ("一路向北.mkv", "周杰伦 - 东风破.mp4"):
+            with open(os.path.join(scan_dir, _name), "wb") as f:
+                f.write(b"\x00" * 1024)
+        lib = core.LocalLibrary(tmpd, logger=log)
+        added, removed, total = lib.scan(scan_dir)
+        assert (added, removed, total) == (2, 0, 2), f"scan got {(added, removed, total)}"
+        hits = lib.search("东风破", 0, 5)
+        assert len(hits) == 1 and hits[0]["singer"] == "周杰伦" and hits[0]["id"].startswith("local:"), f"search got {hits}"
+        assert lib.count_all() == 2 and lib.count_search("向北") == 1
+        shutil.rmtree(tmpd, ignore_errors=True)
+        slog("local library scan/search OK")
+    except Exception as e:
+        slog(f"FAIL local library {type(e).__name__}: {e}")
         return finish(1)
 
     # 3i) 公告拦截（v1.5.6：URL 校验、源列表、缓存清理、取址换源）
