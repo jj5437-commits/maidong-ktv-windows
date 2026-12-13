@@ -4,7 +4,7 @@
 
 复刻安卓开源版（ktv668899/maidong-ktv V1.5.10）的三套协议：
   1. 曲库同步：mconn.cherryonline.cn/mls-api（RSA 登录 → cookie → sqlite/sync → gz 曲库）
-  2. 歌曲取址：7 个源站 i.php 取 token → music/do.php 取播放地址（MD5 签名，裸 HTTP 干净请求）
+  2. 歌曲取址：源站 i.php 取 token → music/do.php 取播放地址（MD5 签名，裸 HTTP 干净请求）
   3. 设备心跳：hbeat.ktvsky.com/whoami（维持歌曲源「合法设备」判定）
 
 纪律：token / cookie / 带签名完整 URL 一律不写日志，只记 host 与状态码。
@@ -25,7 +25,7 @@ from urllib.parse import quote, urlparse
 import requests
 
 APP_NAME = "MaidongKTVWin"
-APP_VERSION = "1.5.5"
+APP_VERSION = "1.5.6"
 
 # ── 曲库同步（MuseDbSync.kt 镜像） ──────────────────────────────
 RSA_PUB_B64 = (
@@ -45,17 +45,25 @@ VER = "2.0"
 VN = "4.1.3.03281430"
 DEVICE_SN = "2d7bb4a7d7f8"
 FALLBACK_MAC = "ae60e9547958"
+# v1.5.6（2026-12-13 公告事故）：旧 7 源已陆续失效——w.w345.my 取 token
+# 403、mm.kk456.top 与 w.w345.my:66 把任何歌都换成「版本停用公告」文件、
+# z.w345.my / b.sktv.top 明确封禁、w345.my 时好时坏（几分钟内由真歌变
+# 公告）；只有 desktok.top 三首实测全是真歌。主源改电视版当前使用的
+# zk.ktv1.top:6677（实测三首真歌），desktok.top 留作后备；其余旧源全部
+# 去掉。取址结果另加 URL 校验（见 validate_song_url），后备源日后若也
+# 发公告会被校验挡下、自动换源，不会再把公告当真歌缓存。
 DEFAULT_HOSTS = [
-    "http://w.w345.my",
+    "http://zk.ktv1.top:6677",
     "http://desktok.top",
-    "http://mm.kk456.top",
-    "http://w.w345.my:66",
-    "http://z.w345.my",
-    "http://b.sktv.top",
-    "http://w345.my",
 ]
 RESOLVE_TIMEOUT_S = 8          # 单次请求超时（与安卓版一致）
-RESOLVE_BUDGET_S = 60          # 取址总预算：7 源 × 2 请求，超预算停链
+RESOLVE_BUDGET_S = 60          # 取址总预算，超预算停链
+
+# 「版本停用公告」文件特征（2026-12-13 实测）：无论点哪首歌都返回同一
+# 文件，大小恒为 18,248,220 字节、明文 TS。缓存清理与下载后校验都按
+# 这个精确大小识别，只删/拒这个大小，绝不误删真歌。
+ANNOUNCE_FILE_SIZE = 18248220
+ANNOUNCE_URL_HOSTS = ("wb66.cn",)
 
 # ── 心跳（MainActivity.sendDeviceHeartbeat 镜像） ────────────────
 LEGACY_PACKAGE = "com.origjoy.local.ktv"
@@ -277,6 +285,65 @@ class ResolveError(Exception):
         self.risk_blocked = risk_blocked
 
 
+class AnnouncementFileError(Exception):
+    """下载回来的文件是源站下发的「版本停用公告」（精确大小命中），不是真歌。"""
+
+
+def validate_song_url(url, musicno):
+    """校验取址结果真是所点歌曲（v1.5.6 公告事故修复）。
+
+    真歌 URL 的文件名恒为 <musicno>.ts；公告/demo 地址文件名与歌曲编号
+    无关（如 10188555.ts），且落在已知公告域名下。两条任一不合即拒绝，
+    调用方继续试下一源，且不把该源提升为成功源。
+    """
+    if not url or not musicno:
+        return False
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    for bad in ANNOUNCE_URL_HOSTS:
+        if host == bad or host.endswith("." + bad):
+            return False
+    filename = (u.path or "").rsplit("/", 1)[-1]
+    return filename == f"{musicno}.ts"
+
+
+def cleanup_announcement_cache(cache_dir, logger=None):
+    """删除缓存目录里被公告污染的 .ts（大小恰好 ANNOUNCE_FILE_SIZE）。
+
+    只扫缓存目录顶层、只删精确大小命中的 .ts 文件，删前逐个记日志；
+    返回已删除文件路径列表。目录不存在/读不了时返回空列表，不抛错。
+    """
+    removed = []
+    if not cache_dir or not os.path.isdir(cache_dir):
+        return removed
+    try:
+        names = os.listdir(cache_dir)
+    except OSError as e:
+        log_line(logger, f"[cache-clean] listdir failed dir={cache_dir} {type(e).__name__}")
+        return removed
+    for name in names:
+        if not name.lower().endswith(".ts"):
+            continue
+        path = os.path.join(cache_dir, name)
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) != ANNOUNCE_FILE_SIZE:
+                continue
+        except OSError:
+            continue
+        log_line(logger, f"[cache-clean] removing announcement cache file={name} bytes={ANNOUNCE_FILE_SIZE}")
+        try:
+            os.remove(path)
+            removed.append(path)
+        except OSError as e:
+            log_line(logger, f"[cache-clean] remove failed file={name} {type(e).__name__}")
+    if removed:
+        log_line(logger, f"[cache-clean] removed {len(removed)} announcement file(s) from {cache_dir}")
+    return removed
+
+
 def clean_get(url, timeout=RESOLVE_TIMEOUT_S):
     """裸 HTTP GET：只发 Host + Accept（与安卓版 rawCleanGet 一致，避开源站风控）。返回 (status, body)。"""
     u = urlparse(url)
@@ -299,7 +366,11 @@ def clean_get(url, timeout=RESOLVE_TIMEOUT_S):
 
 
 class SongUrlResolver:
-    """7 源依次取址：i.php 取 token → do.php 取播放地址；成功源置顶、失败源沉底。"""
+    """源站依次取址：i.php 取 token → do.php 取播放地址；成功源置顶、失败源沉底。
+
+    v1.5.6：取址结果必须过 validate_song_url（文件名=<musicno>.ts 且非
+    公告域名）才算成功；公告地址按失败处理、该源沉底、继续试下一源。
+    """
 
     def __init__(self, logger=None):
         self.logger = logger
@@ -313,6 +384,11 @@ class SongUrlResolver:
         if host in self.hosts:
             self.hosts.remove(host)
             self.hosts.append(host)
+
+    def demote(self, host):
+        """下载阶段失败（超时/公告文件）时把刚用的源沉底，下次取址换源重试。"""
+        if host:
+            self._demote(host)
 
     def _promote(self, host):
         if host in self.hosts:
@@ -395,6 +471,16 @@ class SongUrlResolver:
                 self._demote(host)
                 last_err = "no-url"
                 continue
+            if url and not validate_song_url(url, musicno):
+                # 公告/demo 地址：不是所点歌曲。按失败处理、沉底、换下一源，
+                # 绝不提升为成功源（v1.5.6 公告事故根因之一就是无校验置顶）。
+                log_line(
+                    self.logger,
+                    f"[resolve] rejected non-song url musicno={musicno} src={host} urlHost={urlparse(url).netloc}",
+                )
+                self._demote(host)
+                last_err = "bad-url"
+                continue
             if url:
                 self._promote(host)
                 self.last_host = host
@@ -406,8 +492,8 @@ class SongUrlResolver:
             self._demote(host)
             last_err = "no-url"
         if self.saw_risk_403:
-            raise ResolveError("歌曲源试用窗口到期（403），请稍后再试", risk_blocked=True)
-        raise ResolveError(f"全部歌曲源取址失败（{last_err}），请检查网络后重试")
+            raise ResolveError("歌曲源暂时限制了访问，请稍后再试", risk_blocked=True)
+        raise ResolveError("歌曲源没有响应，请检查网络后重试")
 
 
 # ────────────────────────── 设备心跳 ──────────────────────────
@@ -506,51 +592,81 @@ def _row_to_song(row):
     }
 
 
-# ── 歌手分类（v1.5.5） ──────────────────────────────────────────
+# ── 歌手分类（v1.5.5；v1.5.5.1 修热门排序脏数据） ─────────────
 # 数据依据（2026-12-08 飞牛 muse.db 实测，138610 位歌手）：
 # singers 表确有 area（地区）与 type（性别/组合）两个字段，可直接用作分类条件，
 # 无需猜歌手籍贯。实测分布：area 大陆 98474 / 外国 24430 / 中国 5662（全是组合）
 # / 港台 4788 / 空 5256；type 男 61131 / 女 42136 / 组合 10191 / 歌星 5380
 # / 空 19772。tags_str 里没有任何含“网络/网红”的标签（LIKE 查询均为 0），
 # 库里不存在“网络歌手”这个官方标签——因此“其他/未分类”一类按规则定义：
-# 库里没给地区或性别的歌手（type 不在 男/女/组合，或 area 为空），这类歌手
-# 按热度排在最后；它不是真正的“网络歌手”标签，分不出的绝不硬分。
+# 库里没给地区或性别的歌手（type 不在 男/女/组合，或 area 为空）；它不是
+# 真正的“网络歌手”标签，分不出的绝不硬分。
 # 各分类是独立筛选条件而非互斥分区（例如外国组合同时属于“组合”与“外国”，
 # 外国歌星同时属于“外国”与“其他/未分类”），界面按分类名展示，不宣称分区。
-# 热度：hot_score 全库 >0；>=100000 的 1904 位（含周杰伦 10324570、张学友
-# 20789865 等），其中 120 位为 INT_MAX（2147483647）哨兵值；列表在所有分类
-# 下仍按 hot_score DESC 排，热门主流永远在前面。
+#
+# 热门排序修复（2026-12-08 serpro 真机 muse.db 实查）：
+# 120 位歌手的 hot_score 是 INT_MAX（2147483647）异常满分，且这 120 行的
+# local_hot_score / rec_score 全为 0，不能靠这两个字段区分真热门与脏行；
+# 歌曲表里另有 545 首歌的 hot_score 也是 INT_MAX。非异常歌手热度与本人
+# 非异常歌曲 hot_score 汇总同量级（卓依婷 59101587 vs 汇总 62186927，
+# 张学友 20789865 vs 22602803），故定版“有效热度”：歌手 hot_score 非异常时
+# 用原值；异常满分时改用本人全部未删除歌曲中、剔除 INT_MAX 歌曲后的
+# hot_score 汇总。实查结果：邓丽君 32507400、刀郎 24777064、刘德华
+# 22355975、伍佰 7735964，仍在前排；“一生有你”仅 17428（全部歌手第
+# 5326 位）、“94836部队”仅 1349（第 28499 位）、“机务一中队”/“常欢”
+# 为 0，自然沉底。热门分类也按有效热度 >=100000 判定（1904 -> 1881 位，
+# 23 位靠异常满分混入且有效热度不足的歌手不再算热门）。
+# 有效热度预计算进 muse.db 内的 maidong_singer_rank 派生表并建排序索引
+# （见 ensure_perf_indexes），避免每页现算把 v1.5.4 的毫秒级翻页拖慢；
+# 派生表尚未建好时，查询走同一公式的兜底表达式，结果一致、只是慢一些。
+SINGER_HOT_SENTINEL = 2147483647
+SINGER_HOT_THRESHOLD = 100000
 SINGER_CATEGORIES = [
     ("all", "全部歌手", ""),
-    ("hot", "热门歌手", "sg.hot_score >= 100000"),
-    ("hk_m", "港台男", "sg.area='港台' AND sg.type='男'"),
-    ("hk_f", "港台女", "sg.area='港台' AND sg.type='女'"),
-    ("cn_m", "内地男", "sg.area='大陆' AND sg.type='男'"),
-    ("cn_f", "内地女", "sg.area='大陆' AND sg.type='女'"),
-    ("group", "组合", "sg.type='组合'"),
-    ("foreign", "外国歌手", "sg.area='外国'"),
-    ("other", "其他·未分类", "(sg.type NOT IN ('男','女','组合') OR sg.area='')"),
+    ("hot", "热门歌手", "{eff} >= 100000"),
+    ("hk_m", "港台男", "{p}area='港台' AND {p}type='男'"),
+    ("hk_f", "港台女", "{p}area='港台' AND {p}type='女'"),
+    ("cn_m", "内地男", "{p}area='大陆' AND {p}type='男'"),
+    ("cn_f", "内地女", "{p}area='大陆' AND {p}type='女'"),
+    ("group", "组合", "{p}type='组合'"),
+    ("foreign", "外国歌手", "{p}area='外国'"),
+    ("other", "其他·未分类", "({p}type NOT IN ('男','女','组合') OR {p}area='')"),
 ]
 SINGER_CATEGORY_KEYS = [k for k, _l, _c in SINGER_CATEGORIES]
 
+# 兜底查询用的有效热度表达式（歌手表别名固定 sg；只对异常满分行跑子查询）。
+_SINGER_EFFECTIVE_HOT_EXPR = (
+    "CASE WHEN sg.hot_score = 2147483647 THEN COALESCE(("
+    "SELECT SUM(CASE WHEN s.hot_score < 2147483647 THEN s.hot_score ELSE 0 END) "
+    "FROM song_singer_relations ssr "
+    "INNER JOIN songs s ON s.id = ssr.song_id AND s.deleted_at IS NULL "
+    "WHERE ssr.singer_id = sg.id), 0) ELSE sg.hot_score END"
+)
 
-def _singer_category_condition(category):
-    """分类对应的 SQL 条件（拼在 WHERE 后，含前导 AND；未知分类按全部处理）。"""
+
+def _singer_category_condition(category, prefix="", effective_expr="effective_hot"):
+    """分类对应的 SQL 条件（拼在 WHERE 后，含前导 AND；未知分类按全部处理）。
+
+    prefix：area/type 字段的表别名前缀（派生表查询为空，歌手表兜底查询为
+    "sg."）；effective_expr：有效热度表达式（派生表为列名，兜底为公式）。
+    """
     for _k, _l, _cond in SINGER_CATEGORIES:
         if _k == category and _cond:
-            return " AND " + _cond
+            return " AND " + _cond.format(p=prefix, eff=effective_expr)
     return ""
 
 
 class MuseDb:
     # v1.5.4：一次建好的查询索引（建在 muse.db 文件本身；曲库同步换新库后按
     # db_version 重新建一次，见 ensure_perf_indexes）。
+    # v1.5.5.1：同一入口再建 maidong_singer_rank 派生表（歌手有效热度预计算
+    # + 排序索引），修 120 位异常满分歌手整组顶到热门前排的问题。
     PERF_INDEXES = [
         ("idx_perf_singers_hot",
          "CREATE INDEX IF NOT EXISTS idx_perf_singers_hot "
          "ON singers(hot_score DESC, local_hot_score DESC, name ASC)"),
     ]
-    PERF_INDEX_MARKER = "v154-1"
+    PERF_INDEX_MARKER = "v1551-1"
 
     def __init__(self, db_path):
         self.db_path = db_path
@@ -614,11 +730,33 @@ class MuseDb:
         self._count_cache[key] = n
         return n
 
+    def _has_singer_rank(self, conn=None):
+        """maidong_singer_rank 派生表是否已建好（conn 给定时不另取锁）。"""
+        try:
+            if conn is not None:
+                row = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='maidong_singer_rank'"
+                ).fetchone()
+                return row is not None
+            if not self.open():
+                return False
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='maidong_singer_rank'"
+                ).fetchone()
+                return row is not None
+        except sqlite3.Error:
+            return False
+
     def ensure_perf_indexes(self, logger=None):
-        """一次建好 PERF_INDEXES（后台线程调用；失败只记日志不抛错）。
+        """一次建好 PERF_INDEXES 与歌手有效热度派生表（后台线程调用；失败只记日志）。
 
         曲库同步会整体替换 muse.db，所以按 db_version 做标记：版本变了
-        就重建一次；已建好时直接跳过。"""
+        就重建一次；已建好时直接跳过。派生表 maidong_singer_rank 只存
+        歌手列表需要的字段与预计算 effective_hot（规则见 SINGER_CATEGORIES
+        上方注释），不改官方 singers 表本身。"""
         try:
             data_dir = os.path.dirname(self.db_path)
             version = ""
@@ -627,18 +765,58 @@ class MuseDb:
                     version = f.read().strip()
             except OSError:
                 version = str(self._db_stamp())
-            marker_path = os.path.join(data_dir, "db_indexes_v154.txt")
+            marker_path = os.path.join(data_dir, "db_indexes_v1551.txt")
             try:
                 with open(marker_path, "r", encoding="utf-8") as f:
-                    if f.read().strip() == version + "|" + self.PERF_INDEX_MARKER:
+                    if f.read().strip() == version + "|" + self.PERF_INDEX_MARKER and self._has_singer_rank():
                         return True
             except OSError:
                 pass
             conn = sqlite3.connect(self.db_path, timeout=30)
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 for _name, sql in self.PERF_INDEXES:
                     conn.execute(sql)
+                # v1.5.5.1：歌手有效热度派生表。整表重建放在同一事务里，
+                # 读连接要么看不到表（走兜底公式），要么看到完整新表，
+                # 不会读到建一半的数据。
+                conn.execute("DROP TABLE IF EXISTS maidong_singer_rank")
+                conn.execute(
+                    "CREATE TABLE maidong_singer_rank ("
+                    "singer_id TEXT PRIMARY KEY, name TEXT, name_cap TEXT, "
+                    "name_full TEXT, name_trim TEXT, area TEXT, type TEXT, "
+                    "deleted_at INTEGER, hot_score INTEGER, "
+                    "local_hot_score INTEGER, effective_hot INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "INSERT INTO maidong_singer_rank "
+                    "SELECT sg.id, sg.name, sg.name_cap, sg.name_full, sg.name_trim, "
+                    "sg.area, sg.type, sg.deleted_at, sg.hot_score, sg.local_hot_score, "
+                    "CASE WHEN sg.hot_score = 2147483647 "
+                    "THEN COALESCE(clean.clean_sum, 0) ELSE sg.hot_score END "
+                    "FROM singers sg LEFT JOIN ("
+                    "SELECT ssr.singer_id, "
+                    "SUM(CASE WHEN s.hot_score < 2147483647 THEN s.hot_score ELSE 0 END) AS clean_sum "
+                    "FROM song_singer_relations ssr "
+                    "INNER JOIN singers x ON x.id = ssr.singer_id "
+                    "AND x.hot_score = 2147483647 "
+                    "INNER JOIN songs s ON s.id = ssr.song_id AND s.deleted_at IS NULL "
+                    "GROUP BY ssr.singer_id"
+                    ") clean ON clean.singer_id = sg.id"
+                )
+                conn.execute(
+                    "CREATE INDEX idx_maidong_singer_rank_hot "
+                    "ON maidong_singer_rank(effective_hot DESC, local_hot_score DESC, "
+                    "name ASC, singer_id ASC)"
+                )
+                n_rank = conn.execute("SELECT COUNT(*) FROM maidong_singer_rank").fetchone()[0]
+                n_singers = conn.execute("SELECT COUNT(*) FROM singers").fetchone()[0]
+                if n_rank != n_singers:
+                    raise sqlite3.Error(f"singer rank rows {n_rank} != singers {n_singers}")
                 conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
             try:
@@ -646,7 +824,7 @@ class MuseDb:
                     f.write(version + "|" + self.PERF_INDEX_MARKER)
             except OSError:
                 pass
-            log_line(logger, "[db] perf indexes ready")
+            log_line(logger, "[db] perf indexes + singer rank ready")
             return True
         except Exception as e:
             log_line(logger, f"[db] perf indexes skipped: {type(e).__name__}: {e}")
@@ -733,17 +911,28 @@ class MuseDb:
     def count_singers(self, keyword, category="all"):
         q = (keyword or "").strip()
         args = []
-        cond = ""
-        if q:
-            cond = " AND " + _text_condition(q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args)
-        cond += _singer_category_condition(category)
-        return self._cached_count(
-            ("singers", q, category),
-            "SELECT COUNT(*) FROM singers sg "
-            "WHERE sg.deleted_at IS NULL AND sg.name IS NOT NULL AND sg.name<>'' "
-            f"{cond}",
-            args,
-        )
+        if self._has_singer_rank():
+            cond = ""
+            if q:
+                cond = " AND " + _text_condition(q, "", ["name", "name_cap", "name_full", "name_trim"], args)
+            cond += _singer_category_condition(category)
+            sql = (
+                "SELECT COUNT(*) FROM maidong_singer_rank "
+                "WHERE deleted_at IS NULL AND name IS NOT NULL AND name<>'' "
+                f"{cond}"
+            )
+        else:
+            # 派生表未建好（启动后台建表期间/建表失败）：同一有效热度公式兜底。
+            cond = ""
+            if q:
+                cond = " AND " + _text_condition(q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args)
+            cond += _singer_category_condition(category, "sg.", _SINGER_EFFECTIVE_HOT_EXPR)
+            sql = (
+                "SELECT COUNT(*) FROM singers sg "
+                "WHERE sg.deleted_at IS NULL AND sg.name IS NOT NULL AND sg.name<>'' "
+                f"{cond}"
+            )
+        return self._cached_count(("singers", q, category), sql, args)
 
     def count_songs_by_singer_id(self, singer_id):
         # v1.5.4：同上，EXISTS 改 JOIN（serpro 实测 5.3 秒 → 0 毫秒）。
@@ -841,34 +1030,71 @@ class MuseDb:
         )
         return rows[0] if rows else None
 
-    # ── 歌手列表（v1.1 新增；v1.5.5 加分类筛选） ──
+    # ── 歌手列表（v1.1 新增；v1.5.5 加分类筛选；v1.5.5.1 有效热度排序） ──
     def singers(self, keyword, offset, limit, category="all"):
-        """歌手列表：可按名字/拼音首字母/全拼搜索，空关键字按热度列全部（过滤空名）。
+        """歌手列表：可按名字/拼音首字母/全拼搜索，空关键字按有效热度列全部。
+
         category 见 core.SINGER_CATEGORIES（全部/热门/港台男/港台女/内地男/
-        内地女/组合/外国/其他·未分类）；所有分类下均按热度降序，热门在前。"""
+        内地女/组合/外国/其他·未分类）；所有分类下均按有效热度降序（异常
+        满分歌手已按非异常歌曲热度汇总封顶，见 SINGER_CATEGORIES 上方注释），
+        热门主流在前、脏行沉底。返回的 hotScore 即有效热度。"""
         if not self.open():
             return []
         q = (keyword or "").strip()
         args = []
-        cond = ""
-        if q:
-            cond = " AND " + _text_condition(q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args)
-        cond += _singer_category_condition(category)
-        args += [limit, offset]
         with self._lock:
             try:
-                rows = self._conn.execute(
-                    "SELECT sg.id, sg.name, sg.name_cap, sg.hot_score, sg.local_hot_score, "
-                    "(SELECT COUNT(*) FROM song_singer_relations ssr "
-                    "INNER JOIN songs s ON s.id=ssr.song_id "
-                    "WHERE ssr.singer_id=sg.id AND s.deleted_at IS NULL) AS song_count "
-                    "FROM singers sg "
-                    "WHERE sg.deleted_at IS NULL AND sg.name IS NOT NULL AND sg.name<>'' "
-                    f"{cond} "
-                    "ORDER BY sg.hot_score DESC, sg.local_hot_score DESC, sg.name ASC "
-                    "LIMIT ? OFFSET ?",
-                    args,
-                ).fetchall()
+                if self._has_singer_rank(self._conn):
+                    cond = ""
+                    if q:
+                        cond = " AND " + _text_condition(
+                            q, "", ["name", "name_cap", "name_full", "name_trim"], args
+                        )
+                    cond += _singer_category_condition(category)
+                    args += [limit, offset]
+                    rows = self._conn.execute(
+                        "SELECT page.singer_id, page.name, page.name_cap, "
+                        "page.effective_hot, page.local_hot_score, "
+                        "(SELECT COUNT(*) FROM song_singer_relations ssr "
+                        "INNER JOIN songs s ON s.id=ssr.song_id "
+                        "WHERE ssr.singer_id=page.singer_id AND s.deleted_at IS NULL) AS song_count "
+                        "FROM (SELECT singer_id, name, name_cap, effective_hot, local_hot_score "
+                        "FROM maidong_singer_rank "
+                        "WHERE deleted_at IS NULL AND name IS NOT NULL AND name<>'' "
+                        f"{cond} "
+                        "ORDER BY effective_hot DESC, local_hot_score DESC, name ASC, singer_id ASC "
+                        "LIMIT ? OFFSET ?) page "
+                        "ORDER BY page.effective_hot DESC, page.local_hot_score DESC, "
+                        "page.name ASC, page.singer_id ASC",
+                        args,
+                    ).fetchall()
+                else:
+                    cond = ""
+                    if q:
+                        cond = " AND " + _text_condition(
+                            q, "sg.", ["name", "name_cap", "name_full", "name_trim"], args
+                        )
+                    cond += _singer_category_condition(
+                        category, "sg.", _SINGER_EFFECTIVE_HOT_EXPR
+                    )
+                    args += [limit, offset]
+                    rows = self._conn.execute(
+                        "SELECT page.id, page.name, page.name_cap, "
+                        "page.effective_hot, page.local_hot_score, "
+                        "(SELECT COUNT(*) FROM song_singer_relations ssr "
+                        "INNER JOIN songs s ON s.id=ssr.song_id "
+                        "WHERE ssr.singer_id=page.id AND s.deleted_at IS NULL) AS song_count "
+                        "FROM (SELECT sg.id, sg.name, sg.name_cap, sg.local_hot_score, "
+                        f"{_SINGER_EFFECTIVE_HOT_EXPR} AS effective_hot "
+                        "FROM singers sg "
+                        "WHERE sg.deleted_at IS NULL AND sg.name IS NOT NULL AND sg.name<>'' "
+                        f"{cond} "
+                        "ORDER BY effective_hot DESC, sg.local_hot_score DESC, sg.name ASC, sg.id ASC "
+                        "LIMIT ? OFFSET ?) page "
+                        "ORDER BY page.effective_hot DESC, page.local_hot_score DESC, "
+                        "page.name ASC, page.id ASC",
+                        args,
+                    ).fetchall()
             except sqlite3.Error:
                 return []
         return [
@@ -894,191 +1120,6 @@ class MuseDb:
         )
 
 
-# ────────────────────────── 本地曲库（mac v1.1 新增） ──────────────────────────
-# 独立存储 local.db，绝不动官方 muse.db（官方库每次同步整库覆盖，
-# 本地歌没有官方编号也塞不进去）。目前只接 Mac 端 T7 上的周杰伦 MV；
-# Windows 端代码共用但不展示本地页签（见 maidong_win.py）。
-
-LOCAL_MEDIA_EXTS = {".mp4", ".mkv", ".avi", ".flv", ".mp3", ".flac", ".wav", ".m4v", ".mov"}
-LOCAL_ID_PREFIX = "local:"
-
-
-def local_song_id(path):
-    return LOCAL_ID_PREFIX + hashlib.md5(os.path.abspath(path).encode("utf-8")).hexdigest()[:16]
-
-
-def _parse_local_name(stem, default_singer="周杰伦"):
-    """文件名拆歌手/歌名：'歌手 - 歌名' / '歌手－歌名' 拆分，否则默认歌手。"""
-    for sep in (" - ", "－", "–"):
-        if sep in stem:
-            singer, title = stem.split(sep, 1)
-            singer, title = singer.strip(), title.strip()
-            if singer and title:
-                return singer, title
-    return default_singer, stem.strip()
-
-
-class LocalLibrary:
-    """本地歌曲库：扫描指定目录的媒体文件，存独立 local.db。"""
-
-    def __init__(self, data_dir, logger=None):
-        self.data_dir = data_dir
-        self.logger = logger
-        self.db_path = os.path.join(data_dir, "local.db")
-        self._lock = threading.Lock()
-
-    def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=30)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS local_songs ("
-            "id TEXT PRIMARY KEY, title TEXT, singer TEXT, lang TEXT, "
-            "path TEXT UNIQUE, ext TEXT, size INTEGER, added_at INTEGER)"
-        )
-        conn.commit()
-        return conn
-
-    def scan(self, directory, default_singer="周杰伦"):
-        """全量同步指定目录：新增入库、已删文件清掉。返回 (added, removed, total)。"""
-        directory = os.path.abspath(directory or "")
-        found = {}
-        if directory and os.path.isdir(directory):
-            for root, dirs, files in os.walk(directory):
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
-                for name in files:
-                    if name.startswith(".") or name.startswith("._"):
-                        continue
-                    ext = os.path.splitext(name)[1].lower()
-                    if ext not in LOCAL_MEDIA_EXTS:
-                        continue
-                    path = os.path.join(root, name)
-                    try:
-                        size = os.path.getsize(path)
-                    except OSError:
-                        continue
-                    singer, title = _parse_local_name(os.path.splitext(name)[0], default_singer)
-                    found[path] = {
-                        "id": local_song_id(path),
-                        "title": title,
-                        "singer": singer,
-                        "lang": "本地",
-                        "path": path,
-                        "ext": ext,
-                        "size": size,
-                    }
-        with self._lock:
-            conn = self._connect()
-            try:
-                old_paths = {r[0] for r in conn.execute("SELECT path FROM local_songs").fetchall()}
-                new_paths = set(found)
-                removed = len(old_paths - new_paths)
-                if new_paths:
-                    conn.execute(
-                        "DELETE FROM local_songs WHERE path NOT IN (%s)" % ",".join("?" * len(new_paths)),
-                        list(new_paths),
-                    )
-                else:
-                    conn.execute("DELETE FROM local_songs")
-                now = int(time.time())
-                added = 0
-                for path, row in found.items():
-                    if path not in old_paths:
-                        conn.execute(
-                            "INSERT INTO local_songs (id, title, singer, lang, path, ext, size, added_at) "
-                            "VALUES (?,?,?,?,?,?,?,?)",
-                            (row["id"], row["title"], row["singer"], row["lang"],
-                             path, row["ext"], row["size"], now),
-                        )
-                        added += 1
-                conn.commit()
-                total = conn.execute("SELECT COUNT(*) FROM local_songs").fetchone()[0]
-            finally:
-                conn.close()
-        log_line(self.logger, f"[local] scan dir={directory} added={added} removed={removed} total={total}")
-        return added, removed, total
-
-    @staticmethod
-    def _row_to_song(row):
-        _id, title, singer, lang, path, ext, size = row
-        return {
-            "id": _id,
-            "title": title or "",
-            "pinyin": "",
-            "pinyinFull": "",
-            "language": lang or "",
-            "filename": os.path.basename(path or ""),
-            "dbPath": "",
-            "accomp": 0,
-            "hotScore": 0,
-            "localHotScore": 0,
-            "lyrics": "",
-            "original": "",
-            "oModeChannels": "",
-            "singer": singer or "",
-            "musicno": "",
-            "localPath": path or "",
-        }
-
-    def _query(self, sql, args=()):
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(sql, args).fetchall()
-            except sqlite3.Error:
-                return []
-            finally:
-                conn.close()
-        return [self._row_to_song(r) for r in rows]
-
-    def _count(self, sql, args=()):
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(sql, args).fetchone()
-                return int(row[0]) if row else 0
-            except sqlite3.Error:
-                return 0
-            finally:
-                conn.close()
-
-    def count_all(self):
-        return self._count("SELECT COUNT(*) FROM local_songs")
-
-    def list_all(self, offset, limit):
-        return self._query(
-            "SELECT id, title, singer, lang, path, ext, size FROM local_songs "
-            "ORDER BY title ASC LIMIT ? OFFSET ?",
-            (limit, offset),
-        )
-
-    def count_search(self, keyword):
-        q = (keyword or "").strip()
-        if not q:
-            return self.count_all()
-        pat = f"%{q}%"
-        return self._count(
-            "SELECT COUNT(*) FROM local_songs WHERE title LIKE ? OR singer LIKE ?",
-            (pat, pat),
-        )
-
-    def search(self, keyword, offset, limit):
-        q = (keyword or "").strip()
-        if not q:
-            return self.list_all(offset, limit)
-        pat = f"%{q}%"
-        return self._query(
-            "SELECT id, title, singer, lang, path, ext, size FROM local_songs "
-            "WHERE title LIKE ? OR singer LIKE ? ORDER BY title ASC LIMIT ? OFFSET ?",
-            (pat, pat, limit, offset),
-        )
-
-    def song_by_id(self, song_id):
-        rows = self._query(
-            "SELECT id, title, singer, lang, path, ext, size FROM local_songs WHERE id=? LIMIT 1",
-            (song_id,),
-        )
-        return rows[0] if rows else None
-
-
 # ────────────────────────── 歌曲下载 ──────────────────────────
 
 def download_song(url, dest_path, on_progress=None, logger=None):
@@ -1087,9 +1128,15 @@ def download_song(url, dest_path, on_progress=None, logger=None):
     part = dest_path + ".part"
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     done = 0
-    with direct_session().get(url, stream=True, timeout=(15, 120)) as r:
+    # 读超时 30 秒（v1.5.6 由 120 秒收紧）：数据块间隔超 30 秒即判源站
+    # 已死，抛错让上层换源重试，不让用户对着黑屏等两分钟。
+    with direct_session().get(url, stream=True, timeout=(15, 30)) as r:
         r.raise_for_status()
         total = int(r.headers.get("Content-Length") or 0)
+        if total == ANNOUNCE_FILE_SIZE:
+            # 响应头大小已命中公告特征，不必把 18MB 公告下完再拒（v1.5.6）
+            log_line(logger, f"[download] announcement size in header rejected file={os.path.basename(dest_path)} bytes={total}")
+            raise AnnouncementFileError("源站返回的是停用公告，不是歌曲")
         with open(part, "wb") as out:
             for chunk in r.iter_content(256 * 1024):
                 if not chunk:
@@ -1098,6 +1145,16 @@ def download_song(url, dest_path, on_progress=None, logger=None):
                 done += len(chunk)
                 if on_progress and total > 0:
                     on_progress(done, total)
+    if done == ANNOUNCE_FILE_SIZE:
+        # 下回来的正是「版本停用公告」文件（精确大小命中）：删掉、不入缓存，
+        # 抛错让调用方换源重试（v1.5.6）。真歌大小恰好撞上这个数的概率
+        # 可忽略，且公告文件明文未加密、特征恒定。
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        log_line(logger, f"[download] announcement file rejected file={os.path.basename(dest_path)} bytes={done}")
+        raise AnnouncementFileError("源站返回的是停用公告，不是歌曲")
     os.replace(part, dest_path)
     log_line(logger, f"[download] done file={os.path.basename(dest_path)} bytes={done} elapsed={time.time()-t0:.1f}s")
     # 源站下发的是加密 TS（512 字节头 + AES 分段加密），电视版下载后会解密；
