@@ -15,6 +15,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -25,7 +26,7 @@ from urllib.parse import quote, urlparse
 import requests
 
 APP_NAME = "MaidongKTVWin"
-APP_VERSION = "1.5.6"
+APP_VERSION = "1.5.7"
 
 # ── 曲库同步（MuseDbSync.kt 镜像） ──────────────────────────────
 RSA_PUB_B64 = (
@@ -52,9 +53,15 @@ FALLBACK_MAC = "ae60e9547958"
 # zk.ktv1.top:6677（实测三首真歌），desktok.top 留作后备；其余旧源全部
 # 去掉。取址结果另加 URL 校验（见 validate_song_url），后备源日后若也
 # 发公告会被校验挡下、自动换源，不会再把公告当真歌缓存。
+# 2026-12-27 复测：zk.ktv1.top:6677 开始把任何歌都换成 demo 文件
+# （sk.ai679.cn:6677/.../1085.ts，校验可挡但取不到真歌），desktok.top
+# do.php 返回 code=-1；同后台入口 e.ac19.cn 三首实测全真歌、全量下载
+# 解密正常，升为主源；w345.my 当日实测真歌作后备；zk 留第三位
+# （恢复后自动可用，公告/demo 地址有 validate_song_url 挡着）。
 DEFAULT_HOSTS = [
+    "http://e.ac19.cn",
+    "http://w345.my",
     "http://zk.ktv1.top:6677",
-    "http://desktok.top",
 ]
 RESOLVE_TIMEOUT_S = 8          # 单次请求超时（与安卓版一致）
 RESOLVE_BUDGET_S = 60          # 取址总预算，超预算停链
@@ -63,7 +70,7 @@ RESOLVE_BUDGET_S = 60          # 取址总预算，超预算停链
 # 文件，大小恒为 18,248,220 字节、明文 TS。缓存清理与下载后校验都按
 # 这个精确大小识别，只删/拒这个大小，绝不误删真歌。
 ANNOUNCE_FILE_SIZE = 18248220
-ANNOUNCE_URL_HOSTS = ("wb66.cn",)
+ANNOUNCE_URL_HOSTS = ("wb66.cn", "ai679.cn")
 
 # ── 心跳（MainActivity.sendDeviceHeartbeat 镜像） ────────────────
 LEGACY_PACKAGE = "com.origjoy.local.ktv"
@@ -110,6 +117,10 @@ def rsa_encrypt_b64(plaintext):
 
 
 # ────────────────────────── 曲库同步 ──────────────────────────
+
+class CatalogDownloadError(RuntimeError):
+    """曲库下载失败（大白话文案，可直接给用户看）。"""
+
 
 class CatalogSync:
     """官方曲库同步：login → cookie → sync → 下载 gz → md5 校验 → 解压安装。"""
@@ -200,81 +211,243 @@ class CatalogSync:
             log_line(self.logger, f"[catalog] fetch meta failed: {type(e).__name__}: {e}")
             return None
 
-    def download_and_install(self, on_progress=None):
-        """下载并安装曲库。on_progress(pct:int, detail:str|None)。成功返回 (db_path, version)。"""
-        t0 = time.time()
-        s = direct_session()
-        cookie = self._login(s)
-        if not cookie:
-            raise RuntimeError("登录曲库服务失败")
-        meta = self._sync_meta(s, cookie)
-        if not meta:
-            raise RuntimeError("曲库同步失败或无可用文件")
-        version = meta["version"]
+    # v1.5.7：曲库下载断点续传。部分文件（.gz.download）+ 元信息侧车
+    # （.gz.download.meta.json，记 version/md5）保留在数据目录：网络中断
+    # 自动重试（退避）、软件重启后接着下（Range）；服务器不支持 Range
+    # （回 200 全量）自动降级整下；MD5 不符删部分文件整下重来一次。
+    # 失败一律抛 CatalogDownloadError 大白话，不把 requests 原文给用户。
+    MAX_DOWNLOAD_ATTEMPTS = 6
+
+    def _partial_paths(self):
         gz_path = self.db_path + ".gz.download"
-        tmp_path = self.db_path + ".download"
-        try:
-            log_line(self.logger, f"[catalog] downloading db gz from host={urlparse(meta['url']).netloc} version={version}")
-            with s.get(meta["url"], headers=CATALOG_UA, stream=True, timeout=(30, 120)) as r:
-                r.raise_for_status()
-                total = int(r.headers.get("Content-Length") or 0)
-                done = 0
-                last_pct = -1
-                with open(gz_path, "wb") as out:
-                    for chunk in r.iter_content(256 * 1024):
-                        if not chunk:
-                            continue
-                        out.write(chunk)
-                        done += len(chunk)
-                        if total > 0 and on_progress:
-                            pct = min(80, done * 80 // total)
-                            if pct != last_pct:
-                                last_pct = pct
-                                on_progress(pct, None)
-            log_line(self.logger, f"[catalog] gz downloaded bytes={done} elapsed={time.time()-t0:.1f}s")
-            if on_progress:
-                on_progress(80, "正在校验曲库文件")
-            if meta["md5"]:
-                h = hashlib.md5()
-                with open(gz_path, "rb") as f:
-                    for chunk in iter(lambda: f.read(256 * 1024), b""):
-                        h.update(chunk)
-                if h.hexdigest().upper() != meta["md5"]:
-                    raise RuntimeError("曲库文件校验失败（md5 不符）")
-            if on_progress:
-                on_progress(84, "正在解压曲库")
-            with gzip.open(gz_path, "rb") as gz, open(tmp_path, "wb") as out:
-                shutil.copyfileobj(gz, out, 256 * 1024)
-            if on_progress:
-                on_progress(96, "正在安装曲库")
-            backup = self.db_path + ".backup"
-            if os.path.exists(backup):
-                os.remove(backup)
-            if os.path.exists(self.db_path):
-                os.rename(self.db_path, backup)
+        return gz_path, gz_path + ".meta.json"
+
+    def _clear_partial(self):
+        for p in self._partial_paths():
             try:
-                os.rename(tmp_path, self.db_path)
+                if os.path.exists(p):
+                    os.remove(p)
             except OSError:
-                if os.path.exists(backup):
-                    os.rename(backup, self.db_path)
-                raise
-            if os.path.exists(backup):
-                os.remove(backup)
-            with open(self.version_path, "w", encoding="utf-8") as f:
-                f.write(version)
-            with open(self.stamp_path, "w", encoding="utf-8") as f:
-                f.write(str(int(time.time() * 1000)))
-            if on_progress:
-                on_progress(100, "曲库就绪")
-            log_line(self.logger, f"[catalog] installed db version={version} elapsed={time.time()-t0:.1f}s")
-            return self.db_path, version
-        finally:
-            for p in (gz_path, tmp_path):
+                pass
+
+    def _partial_size(self):
+        gz_path, _ = self._partial_paths()
+        try:
+            return os.path.getsize(gz_path)
+        except OSError:
+            return 0
+
+    def _check_partial_meta(self, meta):
+        """部分文件与本次远端 version/md5 对得上才续传，对不上清掉重下。"""
+        gz_path, meta_path = self._partial_paths()
+        if not os.path.exists(gz_path):
+            return
+        saved = None
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            saved = None
+        if not saved or str(saved.get("version")) != str(meta["version"]) \
+                or (saved.get("md5") or "").upper() != (meta.get("md5") or "").upper():
+            log_line(self.logger, "[catalog] partial meta mismatch, restart download")
+            self._clear_partial()
+            return
+        try:
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump({"version": meta["version"], "md5": meta.get("md5") or ""}, f)
+        except OSError:
+            pass
+
+    def _save_partial_meta(self, meta):
+        _gz, meta_path = self._partial_paths()
+        try:
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump({"version": meta["version"], "md5": meta.get("md5") or ""}, f)
+        except OSError:
+            pass
+
+    def _stream_gz_once(self, session, meta, on_progress):
+        """单次流式下载（带 Range 续传）。返回完整大小；中断抛异常由上层重试。"""
+        gz_path, _ = self._partial_paths()
+        offset = self._partial_size()
+        headers = dict(CATALOG_UA)
+        if offset > 0:
+            headers["Range"] = f"bytes={offset}-"
+        with session.get(meta["url"], headers=headers, stream=True, timeout=(30, 60)) as r:
+            if r.status_code == 416 and offset > 0:
+                # 服务器说已无可续内容：多半已下完整，交 MD5 校验裁决
+                log_line(self.logger, f"[catalog] range not satisfiable at {offset}, treat as complete")
+                return offset
+            r.raise_for_status()
+            total = 0
+            if r.status_code == 206:
+                # Content-Range: bytes start-end/total
+                cr = r.headers.get("Content-Range", "")
+                m = re.search(r"/(\d+)\s*$", cr)
+                if m:
+                    total = int(m.group(1))
+                if not total:
+                    cl = int(r.headers.get("Content-Length") or 0)
+                    total = offset + cl if cl else 0
+                mode = "ab"
+                done = offset
+                log_line(self.logger, f"[catalog] resume at {offset} total={total}")
+            else:
+                # 200：服务器不支持 Range（或从零下），整下覆盖
+                if offset > 0:
+                    log_line(self.logger, "[catalog] server ignored Range, restart full download")
+                total = int(r.headers.get("Content-Length") or 0)
+                mode = "wb"
+                done = 0
+            last_pct = -1
+            with open(gz_path, mode) as out:
+                # 64KB 分块：连接中断时已收数据尽量已落盘，续传少丢进度
+                for chunk in r.iter_content(64 * 1024):
+                    if not chunk:
+                        continue
+                    out.write(chunk)
+                    out.flush()
+                    done += len(chunk)
+                    if total > 0 and on_progress:
+                        pct = min(80, done * 80 // total)
+                        if pct != last_pct:
+                            last_pct = pct
+                            on_progress(pct, f"正在下载曲库 {done * 100 // total}%"
+                                              f"（{done // 1048576}/{total // 1048576}MB）")
+            if total > 0 and done < total:
+                raise ConnectionError(f"catalog stream ended early {done}/{total}")
+            return done
+
+    def download_and_install(self, on_progress=None):
+        """下载并安装曲库（断点续传+自动重试）。成功返回 (db_path, version)。"""
+        t0 = time.time()
+        tmp_path = self.db_path + ".download"
+        retry_sleep = getattr(self, "retry_sleep", time.sleep)
+        _last_pct = [0]
+        _orig_progress = on_progress
+        def on_progress(pct, detail=None):
+            _last_pct[0] = pct
+            if _orig_progress:
+                _orig_progress(pct, detail)
+        try:
+            for cycle in range(2):  # 第 2 轮仅用于 MD5 不符后整下重来
+                s = direct_session()
+                cookie = self._login(s)
+                if not cookie:
+                    raise CatalogDownloadError(
+                        "连不上曲库服务，请检查网络后点「检查曲库更新」重试")
+                meta = self._sync_meta(s, cookie)
+                if not meta:
+                    raise CatalogDownloadError(
+                        "曲库服务暂时不可用，请稍后点「检查曲库更新」重试")
+                version = meta["version"]
+                self._check_partial_meta(meta)
+                self._save_partial_meta(meta)
+                log_line(self.logger,
+                         f"[catalog] downloading db gz host={urlparse(meta['url']).netloc} "
+                         f"version={version} partial={self._partial_size()}")
+                done = 0
+                last_exc = None
+                for attempt in range(1, self.MAX_DOWNLOAD_ATTEMPTS + 1):
+                    try:
+                        if attempt > 1:
+                            # 重试前刷新登录与下载地址（旧地址可能已过期）
+                            s = direct_session()
+                            cookie = self._login(s)
+                            fresh = self._sync_meta(s, cookie) if cookie else None
+                            if fresh:
+                                if str(fresh["version"]) != str(meta["version"]) \
+                                        or (fresh.get("md5") or "").upper() != (meta.get("md5") or "").upper():
+                                    log_line(self.logger, "[catalog] remote changed during retry, restart")
+                                    self._clear_partial()
+                                    meta = fresh
+                                    version = meta["version"]
+                                    self._save_partial_meta(meta)
+                                else:
+                                    meta = fresh
+                        done = self._stream_gz_once(s, meta, on_progress)
+                        last_exc = None
+                        break
+                    except Exception as e:
+                        last_exc = e
+                        have = self._partial_size()
+                        log_line(self.logger,
+                                 f"[catalog] attempt {attempt}/{self.MAX_DOWNLOAD_ATTEMPTS} "
+                                 f"failed have={have} {type(e).__name__}: {e}")
+                        if attempt >= self.MAX_DOWNLOAD_ATTEMPTS:
+                            break
+                        if on_progress:
+                            on_progress(_last_pct[0], "网络中断，正在自动重试，"
+                                                     "已下载的进度已保存")
+                        retry_sleep(min(30, 2 ** attempt))
+                if last_exc is not None:
+                    have_mb = self._partial_size() // 1048576
+                    raise CatalogDownloadError(
+                        f"曲库下载中断（已下 {have_mb}MB，进度已保存），"
+                        "请检查网络后点「检查曲库更新」，会接着上次的进度继续下载")
+                gz_path, _ = self._partial_paths()
+                log_line(self.logger,
+                         f"[catalog] gz downloaded bytes={done} elapsed={time.time()-t0:.1f}s")
+                if on_progress:
+                    on_progress(80, "正在校验曲库文件")
+                if meta["md5"]:
+                    h = hashlib.md5()
+                    with open(gz_path, "rb") as f:
+                        for chunk in iter(lambda: f.read(256 * 1024), b""):
+                            h.update(chunk)
+                    if h.hexdigest().upper() != meta["md5"]:
+                        log_line(self.logger, "[catalog] md5 mismatch, discard partial")
+                        self._clear_partial()
+                        if cycle == 0:
+                            if on_progress:
+                                on_progress(0, "曲库文件校验没通过，正在重新下载")
+                            continue
+                        raise CatalogDownloadError(
+                            "曲库文件校验没通过，请点「检查曲库更新」重新下载")
+                if on_progress:
+                    on_progress(84, "正在解压曲库")
                 try:
-                    if os.path.exists(p):
-                        os.remove(p)
+                    with gzip.open(gz_path, "rb") as gz, open(tmp_path, "wb") as out:
+                        shutil.copyfileobj(gz, out, 256 * 1024)
+                except (OSError, EOFError) as e:
+                    log_line(self.logger, f"[catalog] gunzip failed {type(e).__name__}: {e}")
+                    self._clear_partial()
+                    if cycle == 0:
+                        continue
+                    raise CatalogDownloadError(
+                        "曲库文件解压失败，请点「检查曲库更新」重新下载")
+                if on_progress:
+                    on_progress(96, "正在安装曲库")
+                backup = self.db_path + ".backup"
+                if os.path.exists(backup):
+                    os.remove(backup)
+                if os.path.exists(self.db_path):
+                    os.rename(self.db_path, backup)
+                try:
+                    os.rename(tmp_path, self.db_path)
                 except OSError:
-                    pass
+                    if os.path.exists(backup):
+                        os.rename(backup, self.db_path)
+                    raise
+                if os.path.exists(backup):
+                    os.remove(backup)
+                with open(self.version_path, "w", encoding="utf-8") as f:
+                    f.write(version)
+                with open(self.stamp_path, "w", encoding="utf-8") as f:
+                    f.write(str(int(time.time() * 1000)))
+                self._clear_partial()
+                if on_progress:
+                    on_progress(100, "曲库就绪")
+                log_line(self.logger,
+                         f"[catalog] installed db version={version} elapsed={time.time()-t0:.1f}s")
+                return self.db_path, version
+        finally:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 # ────────────────────────── 歌曲取址 ──────────────────────────
@@ -1122,8 +1295,8 @@ class MuseDb:
 
 # ────────────────────────── 本地曲库（mac v1.1 新增） ──────────────────────────
 # 独立存储 local.db，绝不动官方 muse.db（官方库每次同步整库覆盖，
-# 本地歌没有官方编号也塞不进去）。目前只接 Mac 端本地 MV 文件夹；
-# Windows 端代码共用但不展示本地页签（见 maidong_win.py）。
+# 本地歌没有官方编号也塞不进去）。Mac v1.1 首发，Windows v1.5.7 跟进
+# （双端共用本类与 UI 逻辑）。
 
 LOCAL_MEDIA_EXTS = {".mp4", ".mkv", ".avi", ".flv", ".mp3", ".flac", ".wav", ".m4v", ".mov"}
 LOCAL_ID_PREFIX = "local:"
@@ -1133,7 +1306,7 @@ def local_song_id(path):
     return LOCAL_ID_PREFIX + hashlib.md5(os.path.abspath(path).encode("utf-8")).hexdigest()[:16]
 
 
-def _parse_local_name(stem, default_singer="周杰伦"):
+def _parse_local_name(stem, default_singer="未知歌手"):
     """文件名拆歌手/歌名：'歌手 - 歌名' / '歌手－歌名' 拆分，否则默认歌手。"""
     for sep in (" - ", "－", "–"):
         if sep in stem:
@@ -1163,12 +1336,12 @@ class LocalLibrary:
         conn.commit()
         return conn
 
-    def scan(self, directory, default_singer="周杰伦"):
+    def scan(self, directory, default_singer="未知歌手"):
         """全量同步指定目录：新增入库、已删文件清掉。返回 (added, removed, total)。"""
         directory = os.path.abspath(directory or "")
         found = {}
         if directory and os.path.isdir(directory):
-            for root, dirs, files in os.walk(directory):
+            for root, dirs, files in os.walk(directory, onerror=lambda _e: None):
                 dirs[:] = [d for d in dirs if not d.startswith(".")]
                 for name in files:
                     if name.startswith(".") or name.startswith("._"):
@@ -1207,13 +1380,17 @@ class LocalLibrary:
                 now = int(time.time())
                 added = 0
                 for path, row in found.items():
+                    # upsert：同路径文件被替换（大小/歌名解析变化）也同步更新，
+                    # added_at 保留首次入库时间。
+                    conn.execute(
+                        "INSERT INTO local_songs (id, title, singer, lang, path, ext, size, added_at) "
+                        "VALUES (?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(path) DO UPDATE SET title=excluded.title, "
+                        "singer=excluded.singer, ext=excluded.ext, size=excluded.size",
+                        (row["id"], row["title"], row["singer"], row["lang"],
+                         path, row["ext"], row["size"], now),
+                    )
                     if path not in old_paths:
-                        conn.execute(
-                            "INSERT INTO local_songs (id, title, singer, lang, path, ext, size, added_at) "
-                            "VALUES (?,?,?,?,?,?,?,?)",
-                            (row["id"], row["title"], row["singer"], row["lang"],
-                             path, row["ext"], row["size"], now),
-                        )
                         added += 1
                 conn.commit()
                 total = conn.execute("SELECT COUNT(*) FROM local_songs").fetchone()[0]
@@ -1526,3 +1703,167 @@ def ensure_decrypted(path, logger=None):
         return True
     log_line(logger, f"[decrypt] FAILED file={os.path.basename(path)}")
     return False
+
+
+# ────────────────────────── 软件自动更新（v1.5.7） ──────────────────────────
+# 启动后台查 GitHub Releases，有新 Windows 版弹窗提示，用户确认后下载
+# 新 EXE（带进度、可取消、校验大小），启动新版退出旧版。只认 Windows
+# 资产：本地文件名是「麦动KTV-Windows版-vX.Y.Z.exe」，但 GitHub 会把
+# 中文字符剥掉，实际资产名形如「KTV-Windows.-v1.5.6.exe」（实测），
+# 两种都认；Mac 的 .zip 永不当更新。访问走直连（direct_session），
+# 连不上静默跳过（自动检查）/大白话提示（手动检查）。
+
+GITHUB_REPO = "jj5437-commits/maidong-ktv-windows"
+GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=20"
+GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
+_WINDOWS_ASSET_RE = re.compile(
+    r"(?:麦动KTV-Windows版|KTV-Windows\.?|MaidongKTV-Win)-v(\d+(?:\.\d+){2,3})\.exe$",
+    re.IGNORECASE,
+)
+
+
+class UpdateDownloadError(RuntimeError):
+    """更新下载失败（大白话文案，可直接给用户看）。"""
+
+
+def parse_version(text):
+    """'v1.5.7' / '1.5.7' -> (1,5,7)；解析不了返回 ()。"""
+    nums = re.findall(r"\d+", str(text or ""))
+    return tuple(int(n) for n in nums[:4])
+
+
+def version_newer(candidate, current):
+    a, b = parse_version(candidate), parse_version(current)
+    if not a:
+        return False
+    n = max(len(a), len(b))
+    return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
+
+
+def select_windows_update(releases, current_version):
+    """从 GitHub releases 列表里挑最高的、比当前新的 Windows 版资产。
+
+    跳过 draft/prerelease 与 Mac 资产；没有更新返回 None。
+    返回 dict：version/name/size/url/notes/page_url/tag。
+    """
+    best = None
+    for rel in releases or []:
+        if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+            continue
+        for asset in rel.get("assets") or []:
+            name = asset.get("name") or ""
+            m = _WINDOWS_ASSET_RE.search(name)
+            if not m:
+                continue
+            ver = m.group(1)
+            if not version_newer(ver, current_version):
+                continue
+            if best is None or version_newer(ver, best["version"]):
+                best = {
+                    "version": ver,
+                    "name": name,
+                    "size": int(asset.get("size") or 0),
+                    "url": asset.get("browser_download_url") or "",
+                    "notes": (rel.get("body") or "").strip()[:3000],
+                    "page_url": rel.get("html_url") or GITHUB_RELEASES_PAGE,
+                    "tag": rel.get("tag_name") or "",
+                }
+    if best and not best["url"]:
+        return None
+    return best
+
+
+def check_windows_update(current_version=APP_VERSION, session=None, logger=None):
+    """查 GitHub 有无新 Windows 版。返回 (status, info)。
+
+    status: "update"（info 为更新信息）/ "latest"（已是最新）/
+    "error"（连不上或接口异常，info 为大白话原因）。不抛异常。
+    """
+    try:
+        s = session or direct_session()
+        r = s.get(
+            GITHUB_RELEASES_API,
+            headers={"User-Agent": f"MaidongKTV/{current_version}",
+                     "Accept": "application/vnd.github+json"},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            log_line(logger, f"[update] check HTTP {r.status_code}")
+            return "error", "检查更新失败：连不上 GitHub，请检查网络后重试"
+        info = select_windows_update(r.json(), current_version)
+        if info:
+            log_line(logger, f"[update] new version {info['version']} asset={info['name']}")
+            return "update", info
+        return "latest", None
+    except Exception as e:
+        log_line(logger, f"[update] check failed {type(e).__name__}: {e}")
+        return "error", "检查更新失败：连不上 GitHub，请检查网络后重试"
+
+
+def download_update(info, dest_dir, on_progress=None, cancel_event=None,
+                    session=None, logger=None):
+    """下载新版 EXE 到 dest_dir（新文件名，不覆盖正在运行的 exe）。
+
+    on_progress(pct:int)。cancel_event 置位即取消。下载完校验大小与
+    Release 资产一致才改名落盘；失败/取消删 .part 并抛
+    UpdateDownloadError 大白话。成功返回最终文件路径。
+    """
+    os.makedirs(dest_dir, exist_ok=True)
+    final_name = f"麦动KTV-Windows版-v{info['version']}.exe"
+    final_path = os.path.join(dest_dir, final_name)
+    expected = int(info.get("size") or 0)
+    if expected > 0 and os.path.isfile(final_path) \
+            and os.path.getsize(final_path) == expected:
+        log_line(logger, f"[update] already downloaded {final_name}")
+        if on_progress:
+            on_progress(100)
+        return final_path
+    part = final_path + ".part"
+    s = session or direct_session()
+    done = 0
+    try:
+        with s.get(info["url"], stream=True, timeout=(30, 60),
+                   headers={"User-Agent": f"MaidongKTV/{APP_VERSION}"}) as r:
+            r.raise_for_status()
+            total = expected or int(r.headers.get("Content-Length") or 0)
+            last_pct = -1
+            with open(part, "wb") as out:
+                for chunk in r.iter_content(64 * 1024):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise UpdateDownloadError("已取消更新下载")
+                    if not chunk:
+                        continue
+                    out.write(chunk)
+                    done += len(chunk)
+                    if total > 0 and on_progress:
+                        pct = min(100, done * 100 // total)
+                        if pct != last_pct:
+                            last_pct = pct
+                            on_progress(pct)
+    except UpdateDownloadError:
+        _remove_quiet(part)
+        raise
+    except Exception as e:
+        log_line(logger, f"[update] download failed {type(e).__name__}: {e}")
+        _remove_quiet(part)
+        raise UpdateDownloadError(
+            "新版下载失败（网络中断或服务器不可用），请检查网络后重试，"
+            "也可以到发布页手动下载")
+    if expected > 0 and done != expected:
+        log_line(logger, f"[update] size mismatch got={done} expected={expected}")
+        _remove_quiet(part)
+        raise UpdateDownloadError(
+            "新版文件下载不完整（大小对不上），已丢弃，请重新下载")
+    os.replace(part, final_path)
+    log_line(logger, f"[update] downloaded {final_name} bytes={done}")
+    if on_progress:
+        on_progress(100)
+    return final_path
+
+
+def _remove_quiet(path):
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass

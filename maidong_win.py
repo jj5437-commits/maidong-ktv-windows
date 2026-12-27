@@ -125,8 +125,10 @@ def load_config():
         # v1.5.5：界面皮肤（深色金/浅色/护眼绿/深蓝）与闲置自动随机播放开关
         "skin": "深色金",
         "auto_random": True,
-        # mac v1.1：本地歌曲目录（设置里填自己的 MV 文件夹；Windows 端不用）
+        # 本地歌曲目录（mac v1.1 / Windows v1.5.7：设置里填自己的 MV 文件夹）
         "local_dir": "",
+        # v1.5.7：启动时自动检查软件更新（GitHub Releases，仅 Windows 版）
+        "auto_update_check": True,
     }
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -279,7 +281,13 @@ class Controller(QObject):
     catalog_progress = Signal(int, str)    # pct, detail
     catalog_done = Signal(bool, str)       # ok, message
     status_msg = Signal(str)
-    local_changed = Signal()               # mac v1.1：本地扫描完成
+    local_changed = Signal()               # 本地扫描完成（mac v1.1 / Win v1.5.7）
+    history_changed = Signal()             # v1.5.7：历史记录变化
+    update_available = Signal(dict, bool)  # v1.5.7：发现新版 (info, 是否手动检查)
+    update_status = Signal(str)            # v1.5.7：手动检查结果大白话
+    update_progress = Signal(int)          # v1.5.7：更新下载进度 pct
+    update_downloaded = Signal(str, dict)  # v1.5.7：新版已下载 (path, info)
+    update_failed = Signal(str)            # v1.5.7：更新下载失败大白话
 
     def __init__(self, cfg):
         super().__init__()
@@ -299,13 +307,22 @@ class Controller(QObject):
         self._last_state_save = 0.0
         self.shutting_down = False   # 关窗时置位，阻止 end-file 误触发切歌写坏续播状态
         self.played_history = self._load_history()  # v1.5.5：已点历史（持久化）
+        self._update_cancel = threading.Event()     # v1.5.7：更新下载取消开关
+        self._update_downloading = False
 
     # ── 已点历史（v1.5.5：闲置自动随机播放的来源） ──
     def _load_history(self):
+        # v1.5.7：旧格式（无 played_at 时间戳）兼容迁移——保留原条目，
+        # 时间显示为「—」，新播放的歌带时间戳排在前面，不丢用户现有历史。
         try:
             with open(HISTORY_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return [s for s in (data or []) if isinstance(s, dict) and s.get("id")][:HISTORY_MAX]
+            out = []
+            for s in data or []:
+                if isinstance(s, dict) and s.get("id"):
+                    s.setdefault("played_at", 0)
+                    out.append(s)
+            return out[:HISTORY_MAX]
         except (OSError, ValueError):
             return []
 
@@ -321,14 +338,29 @@ class Controller(QObject):
             log(f"[history] save failed {type(e).__name__}: {e}")
 
     def record_played(self, song):
-        """一首歌开始播放时记入历史（去重、最近的在前、上限 200 首、落盘）。"""
+        """一首歌开始播放时记入历史（去重、最近的在前、上限 200 首、落盘）。
+
+        v1.5.7：带 played_at 时间戳，历史页签按时间倒序展示；本地歌与
+        云端歌都记（本地歌保留 localPath，历史里点歌可直接播原文件）。
+        """
         if not song or not song.get("id"):
             return
+        entry = dict(song)
+        entry["played_at"] = int(time.time())
         with self._lock:
             self.played_history = [s for s in self.played_history if s.get("id") != song["id"]]
-            self.played_history.insert(0, dict(song))
+            self.played_history.insert(0, entry)
             self.played_history = self.played_history[:HISTORY_MAX]
         self._save_history()
+        self.history_changed.emit()
+
+    def clear_history(self):
+        """清空历史记录（v1.5.7 历史页签）。"""
+        with self._lock:
+            self.played_history = []
+        self._save_history()
+        self.history_changed.emit()
+        log("[history] cleared")
 
     def pick_random_history(self, exclude_id=None):
         """从已点历史里随机挑一首（尽量不重复刚播完的那首；历史为空返回 None）。"""
@@ -422,6 +454,11 @@ class Controller(QObject):
         return os.path.join(self.cfg["cache_dir"], song.get("filename") or "")
 
     def is_cached(self, song):
+        # 本地歌：原文件在即视为可播；绝不能走下面公告清理（用户自己的
+        # 文件大小恰好命中公告特征时会被误删）。
+        if (song.get("id") or "").startswith("local:"):
+            p = song.get("localPath") or ""
+            return bool(p and os.path.isfile(p))
         p = self.cache_path(song)
         if not (song.get("filename") and os.path.isfile(p) and os.path.getsize(p) > 0):
             return False
@@ -461,8 +498,20 @@ class Controller(QObject):
             self._song_cache.pop(next(iter(self._song_cache)))
 
     # ── 队列操作（GUI 线程调用） ──
+    def _local_missing_msg(self, song):
+        """本地歌文件已不在时的大白话提示；文件在/非本地歌返回 None。"""
+        if (song.get("id") or "").startswith("local:"):
+            path = song.get("localPath") or ""
+            if not path or not os.path.isfile(path):
+                return (f"本地文件已经不在了：《{song.get('title', '')}》，"
+                        "请确认硬盘已接上，或在设置里重新扫描本地曲库")
+        return None
+
     def add_to_queue(self, song):
         """返回 (ok, message)。重复点歌拒绝（与安卓版一致）。"""
+        missing = self._local_missing_msg(song)
+        if missing:
+            return False, missing
         with self._lock:
             if self.current and self.current["id"] == song["id"]:
                 return False, "歌曲正在播放"
@@ -497,6 +546,10 @@ class Controller(QObject):
         self.ensure_and_play(nxt)
 
     def play_immediately(self, song):
+        missing = self._local_missing_msg(song)
+        if missing:
+            self.status_msg.emit(missing)
+            return False
         with self._lock:
             self.queue = [s for s in self.queue if s["id"] != song["id"]]
             self.current = song
@@ -506,6 +559,7 @@ class Controller(QObject):
         self.save_state(force=True)
         self.state_changed.emit()
         self.ensure_and_play(song)
+        return True
 
     def move_to_next(self, song_id):
         with self._lock:
@@ -537,7 +591,14 @@ class Controller(QObject):
         if (song.get("id") or "").startswith("local:"):
             path = song.get("localPath") or ""
             if not path or not os.path.isfile(path):
-                self.status_msg.emit(f"本地文件不存在：{song.get('title', '')}，请在设置里重新扫描")
+                msg = self._local_missing_msg(song) or "本地文件已经不在了"
+                self.status_msg.emit(msg)
+                with self._lock:
+                    still_current = bool(self.current and self.current["id"] == song["id"])
+                if still_current:
+                    # 当前歌文件没了：大白话提示后自动切下一首，不卡死
+                    self.download_failed.emit(song, msg)
+                    self.skip_failed.emit(song)
                 return
             self.play_now.emit({**song, "localPath": path})
             return
@@ -650,19 +711,32 @@ class Controller(QObject):
             self.db.close()
             self.db.open()
             self.catalog_done.emit(True, f"曲库已更新（版本 {version}，共 {self.db.song_count()} 首）")
+        except core.CatalogDownloadError as e:
+            log(f"[catalog] download failed (plain): {e}")
+            self.catalog_done.emit(False, str(e))
         except Exception as e:
             log(f"[catalog] download failed {type(e).__name__}: {e}")
-            self.catalog_done.emit(False, f"曲库下载失败：{e}")
+            self.catalog_done.emit(
+                False,
+                "曲库下载失败：网络或服务器暂时不可用，已下载的进度已保存，"
+                "请检查网络后点「检查曲库更新」，会接着上次的进度继续下载")
 
-    # ── 本地曲库扫描（mac v1.1：后台线程，不卡界面） ──
-    def start_local_scan(self):
+    # ── 本地曲库扫描（mac v1.1 / Win v1.5.7：后台线程，不卡界面） ──
+    def start_local_scan(self, quiet_if_unset=False):
         def _work():
             d = (self.cfg.get("local_dir") or "").strip()
             if not d:
-                self.status_msg.emit("未设置本地歌曲目录")
+                if not quiet_if_unset:
+                    self.status_msg.emit("未设置本地歌曲目录，请先在「设置」里填本地 MV 文件夹")
+                return
+            if not os.path.isdir(d):
+                self.status_msg.emit(f"本地歌曲目录不存在：{d}，请确认硬盘已接上")
                 return
             try:
-                added, removed, total = self.local_lib.scan(d)
+                # Mac 老用户本地库以周杰伦 MV 为主，无歌手名前缀默认周杰伦
+                # （保持既有行为）；Windows 新功能默认「未知歌手」不乱认。
+                added, removed, total = self.local_lib.scan(
+                    d, default_singer="周杰伦" if _IS_DARWIN else "未知歌手")
                 self.status_msg.emit(f"本地曲库已更新：共 {total} 首（新增 {added}，移除 {removed}）")
             except Exception as e:
                 log(f"[local] scan failed {type(e).__name__}: {e}")
@@ -692,6 +766,54 @@ class Controller(QObject):
                     f.write(str(int(time.time() * 1000)))
             except OSError:
                 pass
+
+    # ── 软件自动更新（v1.5.7，仅 Windows 版） ──
+    def check_update_async(self, manual=False):
+        """后台查 GitHub 新版。自动检查连不上静默；手动检查给大白话结果。"""
+        if _IS_DARWIN:
+            if manual:
+                self.update_status.emit("macOS 版请到 GitHub 发布页查看更新")
+            return
+        threading.Thread(target=self._update_check_worker, args=(manual,),
+                         daemon=True).start()
+
+    def _update_check_worker(self, manual):
+        status, info = core.check_windows_update(core.APP_VERSION, logger=log)
+        if status == "update":
+            self.update_available.emit(info, manual)
+        elif manual:
+            self.update_status.emit(
+                f"已是最新版（v{core.APP_VERSION}）" if status == "latest"
+                else str(info))
+        # 自动检查失败/已是最新：静默，不打扰唱歌
+
+    def start_update_download(self, info, dest_dir):
+        if self._update_downloading:
+            return
+        self._update_downloading = True
+        self._update_cancel.clear()
+        threading.Thread(target=self._update_download_worker,
+                         args=(info, dest_dir), daemon=True).start()
+
+    def cancel_update_download(self):
+        self._update_cancel.set()
+
+    def _update_download_worker(self, info, dest_dir):
+        try:
+            path = core.download_update(
+                info, dest_dir,
+                on_progress=lambda pct: self.update_progress.emit(pct),
+                cancel_event=self._update_cancel, logger=log)
+            self.update_downloaded.emit(path, info)
+        except core.UpdateDownloadError as e:
+            self.update_failed.emit(str(e))
+        except Exception as e:
+            log(f"[update] download worker failed {type(e).__name__}: {e}")
+            self.update_failed.emit(
+                "新版下载失败，请检查网络后重试，也可以到发布页手动下载")
+        finally:
+            self._update_downloading = False
+
 
 # ─────────────────────── 歌词（sidecar .lrc） ───────────────────────
 
@@ -1437,9 +1559,10 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_category_tab(), "分类")
         self.tabs.addTab(self._build_singer_tab(), "歌手")
         self.tabs.addTab(self._build_search_tab(), "搜索")
-        # mac v1.1：本地曲库页签（只在 macOS 显示，Windows 行为不变）
-        if _IS_DARWIN:
-            self.tabs.addTab(self._build_local_tab(), "本地")
+        # 本地曲库页签（mac v1.1 / Windows v1.5.7 双端显示）
+        self.tabs.addTab(self._build_local_tab(), "本地")
+        # v1.5.7：历史歌曲记录页签
+        self.tabs.addTab(self._build_history_tab(), "历史")
         self.tabs.addTab(self._build_settings_tab(), "设置")
         self.tabs.addTab(self._build_about_tab(), "关于")
 
@@ -1569,7 +1692,7 @@ class MainWindow(QMainWindow):
         box.addLayout(row2)
         return w
 
-    # ── 本地曲库页签（mac v1.1） ──
+    # ── 本地曲库页签（mac v1.1 / Windows v1.5.7） ──
     def _build_local_tab(self):
         w = QWidget()
         box = QVBoxLayout(w)
@@ -1638,6 +1761,204 @@ class MainWindow(QMainWindow):
     def _on_local_changed(self):
         self._refresh_local_label()
         self._do_local_search(0)
+
+    # ── 历史歌曲记录页签（v1.5.7） ──
+    def _build_history_tab(self):
+        w = QWidget()
+        box = QVBoxLayout(w)
+        self.history_info_label = QLabel("历史记录：—")
+        box.addWidget(self.history_info_label)
+        self.history_table = QTableWidget(0, 4)
+        self.history_table.setHorizontalHeaderLabels(["歌名", "歌手", "播放时间", "来源"])
+        self.history_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.history_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.history_table.setAlternatingRowColors(True)
+        self.history_table.setShowGrid(False)
+        self.history_table.verticalHeader().setDefaultSectionSize(34)
+        self.history_table.verticalHeader().setFixedWidth(36)
+        from PySide6.QtWidgets import QHeaderView
+
+        hh = self.history_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.Fixed)
+        hh.setSectionResizeMode(2, QHeaderView.Fixed)
+        hh.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.history_table.setColumnWidth(1, 210)
+        self.history_table.setColumnWidth(2, 170)
+        self.history_table.setColumnWidth(3, 80)
+        self.history_table.cellDoubleClicked.connect(
+            lambda r, c: self._history_order(r))
+        box.addWidget(self.history_table, 1)
+        row = QHBoxLayout()
+        b1 = QPushButton("点歌")
+        b1.clicked.connect(lambda: self._history_order(self.history_table.currentRow()))
+        b2 = QPushButton("立即播放")
+        b2.clicked.connect(lambda: self._history_play(self.history_table.currentRow()))
+        b_clear = QPushButton("清空历史")
+        b_clear.clicked.connect(self._clear_history)
+        row.addWidget(b1)
+        row.addWidget(b2)
+        row.addStretch(1)
+        row.addWidget(b_clear)
+        box.addLayout(row)
+        return w
+
+    def _history_song_at(self, row):
+        hist = self.controller.played_history
+        if 0 <= row < len(hist):
+            song = dict(hist[row])
+            song.pop("played_at", None)
+            return song
+        return None
+
+    def _refresh_history(self):
+        if not hasattr(self, "history_table"):
+            return
+        hist = self.controller.played_history
+        self.history_table.setRowCount(len(hist))
+        for i, sng in enumerate(hist):
+            ts = int(sng.get("played_at") or 0)
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "—"
+            source = "本地" if str(sng.get("id", "")).startswith("local:") else "云端"
+            self.history_table.setItem(i, 0, QTableWidgetItem(sng.get("title", "")))
+            self.history_table.setItem(i, 1, QTableWidgetItem(sng.get("singer", "")))
+            self.history_table.setItem(i, 2, QTableWidgetItem(when))
+            self.history_table.setItem(i, 3, QTableWidgetItem(source))
+        self.history_info_label.setText(
+            f"历史记录：{len(hist)} 首（最近播放的在最上面，双击可点歌）")
+
+    def _history_order(self, row):
+        song = self._history_song_at(row)
+        if song:
+            self._order(song)
+
+    def _history_play(self, row):
+        song = self._history_song_at(row)
+        if song:
+            self.controller.play_immediately(song)
+
+    def _clear_history(self):
+        if not self.controller.played_history:
+            self.statusBar().showMessage("历史记录已经是空的")
+            return
+        ret = QMessageBox.question(
+            self, "清空历史", "确定要清空全部历史记录吗？清空后闲置自动随机播放将无歌可播。")
+        if ret == QMessageBox.Yes:
+            self.controller.clear_history()
+            self.statusBar().showMessage("历史记录已清空")
+
+    # ── 软件自动更新 UI（v1.5.7，仅 Windows 版） ──
+    def _on_update_available(self, info, manual):
+        # 同一版本本次运行只提示一次（自动检查不反复打扰）
+        if getattr(self, "_update_prompted_version", None) == info.get("version"):
+            return
+        self._update_prompted_version = info.get("version")
+        notes = (info.get("notes") or "").strip()
+        if len(notes) > 1200:
+            notes = notes[:1200] + "…"
+        text = (f"发现新版 v{info['version']}（当前 v{core.APP_VERSION}）。"
+                f"\n\n{notes}" if notes else
+                f"发现新版 v{info['version']}（当前 v{core.APP_VERSION}）。")
+        box = QMessageBox(self)
+        box.setWindowTitle("软件更新")
+        box.setText(text)
+        b_now = box.addButton("现在更新", QMessageBox.AcceptRole)
+        box.addButton("以后再说", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is b_now:
+            self._start_update_download(info)
+
+    def _update_dest_dir(self):
+        """新 EXE 下载目录：当前 exe 旁（新文件名不覆盖运行中的 exe）；
+        不可写时退到临时目录。返回 (目录, 是否临时目录)。"""
+        if getattr(sys, "frozen", False):
+            exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+            try:
+                probe = os.path.join(exe_dir, ".maidong_write_probe")
+                with open(probe, "w") as f:
+                    f.write("x")
+                os.remove(probe)
+                return exe_dir, False
+            except OSError:
+                pass
+            import tempfile
+
+            d = os.path.join(tempfile.gettempdir(), "MaidongKTVUpdate")
+            os.makedirs(d, exist_ok=True)
+            return d, True
+        d = os.path.join(DATA_DIR, "updates")
+        os.makedirs(d, exist_ok=True)
+        return d, False
+
+    def _start_update_download(self, info):
+        from PySide6.QtWidgets import QProgressDialog
+
+        dest_dir, is_temp = self._update_dest_dir()
+        self._update_dest_is_temp = is_temp
+        dlg = QProgressDialog(
+            f"正在下载新版 v{info['version']}…", "取消", 0, 100, self)
+        dlg.setWindowTitle("软件更新")
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.canceled.connect(self.controller.cancel_update_download)
+        self._update_progress_dlg = dlg
+        dlg.show()
+        self.controller.start_update_download(info, dest_dir)
+
+    def _on_update_progress(self, pct):
+        dlg = getattr(self, "_update_progress_dlg", None)
+        if dlg is not None:
+            dlg.setValue(pct)
+
+    def _close_update_progress(self):
+        dlg = getattr(self, "_update_progress_dlg", None)
+        if dlg is not None:
+            dlg.close()
+            self._update_progress_dlg = None
+
+    def _on_update_downloaded(self, path, info):
+        self._close_update_progress()
+        where = f"\n\n新版文件在：{path}" if getattr(
+            self, "_update_dest_is_temp", False) else ""
+        ret = QMessageBox.question(
+            self, "软件更新",
+            f"新版 v{info['version']} 已下载完成。{where}\n\n"
+            "现在启动新版吗？（当前版本会退出，已点列表和进度会保留）")
+        if ret == QMessageBox.Yes:
+            try:
+                import subprocess
+
+                subprocess.Popen([path], cwd=os.path.dirname(path),
+                                 close_fds=True)
+            except OSError as e:
+                log(f"[update] launch new version failed {type(e).__name__}: {e}")
+                QMessageBox.warning(
+                    self, "软件更新",
+                    f"新版启动失败，请手动双击运行：\n{path}")
+                return
+            log(f"[update] launched new version {path}, exiting old")
+            self.close()
+        else:
+            self.statusBar().showMessage(f"新版已下载：{path}")
+
+    def _on_update_failed(self, msg):
+        self._close_update_progress()
+        if "已取消" in msg:
+            self.statusBar().showMessage(msg)
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("软件更新")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(msg)
+        b_page = box.addButton("打开发布页", QMessageBox.AcceptRole)
+        box.addButton("关闭", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is b_page:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+
+            QDesktopServices.openUrl(QUrl(core.GITHUB_RELEASES_PAGE))
 
     def _build_category_tab(self):
         w = QWidget()
@@ -1751,19 +2072,19 @@ class MainWindow(QMainWindow):
         row.addWidget(b_browse)
         box.addLayout(row)
 
-        # mac v1.1：本地歌曲目录（只在 macOS 显示）
-        if _IS_DARWIN:
-            row = QHBoxLayout()
-            row.addWidget(QLabel("本地歌曲目录"))
-            self.local_edit = QLineEdit(self.cfg.get("local_dir", ""))
-            row.addWidget(self.local_edit, 1)
-            b_browse_local = QPushButton("浏览…")
-            b_browse_local.clicked.connect(self._browse_local)
-            row.addWidget(b_browse_local)
-            b_rescan = QPushButton("重新扫描")
-            b_rescan.clicked.connect(self._rescan_local)
-            row.addWidget(b_rescan)
-            box.addLayout(row)
+        # 本地歌曲目录（mac v1.1 / Windows v1.5.7）
+        row = QHBoxLayout()
+        row.addWidget(QLabel("本地歌曲目录"))
+        self.local_edit = QLineEdit(self.cfg.get("local_dir", ""))
+        self.local_edit.setPlaceholderText("填本地 MV 文件夹路径，保存后自动扫描入库")
+        row.addWidget(self.local_edit, 1)
+        b_browse_local = QPushButton("浏览…")
+        b_browse_local.clicked.connect(self._browse_local)
+        row.addWidget(b_browse_local)
+        b_rescan = QPushButton("重新扫描")
+        b_rescan.clicked.connect(self._rescan_local)
+        row.addWidget(b_rescan)
+        box.addLayout(row)
 
         row = QHBoxLayout()
         row.addWidget(QLabel("取址分辨率"))
@@ -1802,6 +2123,19 @@ class MainWindow(QMainWindow):
         row.addStretch(1)
         box.addLayout(row)
 
+        # v1.5.7：软件自动更新（仅 Windows 版检查 GitHub 新版）
+        row = QHBoxLayout()
+        row.addWidget(QLabel(f"软件版本：v{VERSION}"))
+        self.auto_update_check = QCheckBox("启动时自动检查软件更新")
+        self.auto_update_check.setChecked(bool(self.cfg.get("auto_update_check", True)))
+        row.addWidget(self.auto_update_check)
+        b_check_update = QPushButton("检查软件更新")
+        b_check_update.clicked.connect(
+            lambda: self.controller.check_update_async(manual=True))
+        row.addWidget(b_check_update)
+        row.addStretch(1)
+        box.addLayout(row)
+
         b_save = QPushButton("保存设置")
         b_save.clicked.connect(self._save_settings)
         box.addWidget(b_save)
@@ -1825,6 +2159,10 @@ class MainWindow(QMainWindow):
         lic.setReadOnly(True)
         lic.setPlainText(license_text())
         box.addWidget(lic, 1)
+        b_check_update = QPushButton("检查软件更新")
+        b_check_update.clicked.connect(
+            lambda: self.controller.check_update_async(manual=True))
+        box.addWidget(b_check_update)
         return w
 
     # ── 控制器信号 ──
@@ -1840,6 +2178,14 @@ class MainWindow(QMainWindow):
         c.catalog_progress.connect(self._on_catalog_progress)
         c.catalog_done.connect(self._on_catalog_done)
         c.status_msg.connect(lambda m: self.statusBar().showMessage(m))
+        c.local_changed.connect(self._on_local_changed)
+        c.history_changed.connect(self._refresh_history)
+        c.update_available.connect(self._on_update_available)
+        c.update_status.connect(
+            lambda m: QMessageBox.information(self, "检查软件更新", m))
+        c.update_progress.connect(self._on_update_progress)
+        c.update_downloaded.connect(self._on_update_downloaded)
+        c.update_failed.connect(self._on_update_failed)
 
     # ── 初始化 ──
     def _init_player_and_db(self):
@@ -1897,11 +2243,14 @@ class MainWindow(QMainWindow):
             self._load_languages()
             self._load_singers(0)
             self.controller.check_catalog_update_async()
-        # mac v1.1：本地曲库——先显示上次入库内容，再后台扫描同步
-        if _IS_DARWIN:
-            self.controller.local_changed.connect(self._on_local_changed)
-            self._do_local_search(0)
-            self.controller.start_local_scan()
+        # 本地曲库——先显示上次入库内容，再后台扫描同步（双端）
+        self._do_local_search(0)
+        self.controller.start_local_scan(quiet_if_unset=True)
+        self._refresh_history()
+        # v1.5.7：启动后台检查软件更新（可关；连不上静默，不打扰）
+        if not _IS_DARWIN and self.cfg.get("auto_update_check", True):
+            QTimer.singleShot(
+                5000, lambda: self.controller.check_update_async(manual=False))
         # v1.1：恢复已点列表并从上次歌曲/进度续播
         current, position = self.controller.restore_state()
         if current:
@@ -2378,8 +2727,11 @@ class MainWindow(QMainWindow):
 
     def _save_settings(self):
         self.cfg["cache_dir"] = self.cache_edit.text().strip() or self.cfg["cache_dir"]
-        if _IS_DARWIN and hasattr(self, "local_edit"):
+        _old_local_dir = (self.cfg.get("local_dir") or "").strip()
+        if hasattr(self, "local_edit"):
             self.cfg["local_dir"] = self.local_edit.text().strip()
+        if hasattr(self, "auto_update_check"):
+            self.cfg["auto_update_check"] = bool(self.auto_update_check.isChecked())
         self.cfg["resolution"] = self.res_combo.currentText()
         self.cfg["channel_mode"] = self.chan_combo.currentText()
         # v1.5.5：皮肤与自动随机播放开关（皮肤换选时已立即生效+保存，这里再兜底存一次）
@@ -2393,6 +2745,10 @@ class MainWindow(QMainWindow):
         if self.player and self.controller.current:
             self.player.apply_vocal(self.controller.current)
         self.statusBar().showMessage("设置已保存")
+        # 本地目录改了就自动重新扫描入库
+        if (self.cfg.get("local_dir") or "").strip() != _old_local_dir:
+            self._refresh_local_label()
+            self.controller.start_local_scan()
 
     def closeEvent(self, event):
         self.controller.shutting_down = True
@@ -2559,6 +2915,14 @@ def run_selftest():
             assert ctl.pick_random_history(exclude_id=song["id"])["id"] == song2["id"]
             ctl2 = Controller(cfg)
             assert len(ctl2.played_history) == 2 and ctl2.played_history[0]["id"] == song["id"], "history not persisted"
+            # v1.5.7：时间戳 + 清空 + 旧格式（无 played_at）兼容迁移
+            assert all(int(h.get("played_at") or 0) > 0 for h in ctl2.played_history), "played_at missing"
+            ctl2.clear_history()
+            assert ctl2.played_history == [] and Controller(cfg).played_history == [], "clear history failed"
+            with open(globals()["HISTORY_PATH"], "w", encoding="utf-8") as f:
+                json.dump([{"id": "old1", "title": "旧歌", "singer": "旧歌手"}], f, ensure_ascii=False)
+            ctl3 = Controller(cfg)
+            assert len(ctl3.played_history) == 1 and ctl3.played_history[0]["played_at"] == 0, "old history migration failed"
         finally:
             globals()["HISTORY_PATH"] = _old_hist
             shutil.rmtree(tmpd, ignore_errors=True)
@@ -2584,7 +2948,7 @@ def run_selftest():
         import tempfile
 
         tmpd = tempfile.mkdtemp(prefix="local_selftest_")
-        scan_dir = os.path.join(tmpd, "songs")
+        scan_dir = os.path.join(tmpd, "本地 MV 文件夹")
         os.makedirs(scan_dir)
         for _name in ("一路向北.mkv", "周杰伦 - 东风破.mp4"):
             with open(os.path.join(scan_dir, _name), "wb") as f:
@@ -2594,6 +2958,9 @@ def run_selftest():
         assert (added, removed, total) == (2, 0, 2), f"scan got {(added, removed, total)}"
         hits = lib.search("东风破", 0, 5)
         assert len(hits) == 1 and hits[0]["singer"] == "周杰伦" and hits[0]["id"].startswith("local:"), f"search got {hits}"
+        # v1.5.7：无歌手名前缀默认「未知歌手」（Windows 不乱认周杰伦）
+        hits2 = lib.search("一路向北", 0, 5)
+        assert len(hits2) == 1 and hits2[0]["singer"] == "未知歌手", f"default singer got {hits2}"
         assert lib.count_all() == 2 and lib.count_search("向北") == 1
         shutil.rmtree(tmpd, ignore_errors=True)
         slog("local library scan/search OK")
@@ -2610,8 +2977,8 @@ def run_selftest():
         assert not core.validate_song_url("http://wb66.cn/abc/10188555.ts", mno), "announcement url accepted"
         assert not core.validate_song_url(f"http://x.wb66.cn/{mno}.ts", mno), "announcement subdomain accepted"
         assert not core.validate_song_url("http://cdn.example.com/cloud-song/99999999.ts", mno), "wrong musicno accepted"
-        assert core.DEFAULT_HOSTS[0] == "http://zk.ktv1.top:6677", f"hosts={core.DEFAULT_HOSTS}"
-        for _bad in ("w.w345.my", "mm.kk456.top", "z.w345.my", "b.sktv.top"):
+        assert core.DEFAULT_HOSTS[0] == "http://e.ac19.cn", f"hosts={core.DEFAULT_HOSTS}"
+        for _bad in ("mm.kk456.top", "z.w345.my", "b.sktv.top", "desktok.top"):
             assert not any(_bad in h for h in core.DEFAULT_HOSTS), f"dead host still listed: {_bad}"
         # 取址换源：第一源发公告地址必须被拒并沉底，第二源真歌地址通过
         rsv = core.SongUrlResolver(logger=log)
@@ -2645,6 +3012,185 @@ def run_selftest():
         slog("announcement guard OK (url validate / host list / resolve fallback / cache cleanup)")
     except Exception as e:
         slog(f"FAIL announcement guard {type(e).__name__}: {e}")
+        return finish(1)
+
+    # 3j) 曲库断点续传（v1.5.7：本地 HTTP 服务器模拟中断→Range 续传→
+    # MD5 校验安装；服务器不支持 Range 时降级整下）
+    try:
+        import gzip as _gzip
+        import hashlib as _hashlib
+        import tempfile
+        import threading as _threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        payload_db = b"FAKE-MUSE-DB-" + os.urandom(2000000)
+        payload_gz = _gzip.compress(payload_db)
+        payload_md5 = _hashlib.md5(payload_gz).hexdigest().upper()
+        seen_ranges = []
+        state = {"drops_left": 1, "support_range": True}
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                seen_ranges.append(rng)
+                if state["drops_left"] > 0 and not rng:
+                    state["drops_left"] -= 1
+                    cut = len(payload_gz) * 2 // 5
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload_gz)))
+                    self.end_headers()
+                    self.wfile.write(payload_gz[:cut])
+                    self.wfile.flush()
+                    self.connection.close()
+                    return
+                if rng and state["support_range"]:
+                    start = int(rng.split("=")[1].split("-")[0])
+                    body = payload_gz[start:]
+                    self.send_response(206)
+                    self.send_header("Content-Range",
+                                     f"bytes {start}-{len(payload_gz)-1}/{len(payload_gz)}")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload_gz)))
+                self.end_headers()
+                self.wfile.write(payload_gz)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        _threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/muse.db.gz"
+        tmpd = tempfile.mkdtemp(prefix="catalog_resume_selftest_")
+        _orig_direct = core.direct_session
+        try:
+            import requests as _rq
+
+            def _local_session():
+                sess = _rq.Session()
+                sess.trust_env = False
+                return sess
+
+            core.direct_session = _local_session
+            cat = core.CatalogSync(tmpd, logger=log)
+            cat.retry_sleep = lambda _s: None
+            cat._login = lambda sess: "cookie"
+            cat._sync_meta = lambda sess, cookie: {
+                "url": url, "md5": payload_md5, "version": "999"}
+            _path, _ver = cat.download_and_install()
+            assert _ver == "999"
+            with open(os.path.join(tmpd, "muse.db"), "rb") as f:
+                assert f.read() == payload_db, "resumed db content mismatch"
+            assert any(r and r.startswith("bytes=") for r in seen_ranges), \
+                f"no Range resume seen: {seen_ranges}"
+            assert not os.path.exists(os.path.join(tmpd, "muse.db.gz.download")), \
+                "partial not cleaned after install"
+            # 服务器不支持 Range：预置部分文件，应降级整下成功
+            state["support_range"] = False
+            seen_ranges.clear()
+            with open(os.path.join(tmpd, "muse.db.gz.download"), "wb") as f:
+                f.write(payload_gz[:1000])
+            with open(os.path.join(tmpd, "muse.db.gz.download.meta.json"), "w") as f:
+                json.dump({"version": "999", "md5": payload_md5}, f)
+            cat.download_and_install()
+            with open(os.path.join(tmpd, "muse.db"), "rb") as f:
+                assert f.read() == payload_db, "no-range fallback content mismatch"
+        finally:
+            core.direct_session = _orig_direct
+            server.shutdown()
+            shutil.rmtree(tmpd, ignore_errors=True)
+        slog("catalog resume OK (drop -> Range resume -> md5 install; no-range fallback)")
+    except Exception as e:
+        slog(f"FAIL catalog resume {type(e).__name__}: {e}")
+        return finish(1)
+
+    # 3k) 软件自动更新（v1.5.7：版本比较/资产识别/下载校验/取消）
+    try:
+        import tempfile
+        import threading as _threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        assert core.version_newer("1.5.7", "1.5.6")
+        assert core.version_newer("v1.6.0", "1.5.9")
+        assert not core.version_newer("1.5.6", "1.5.6")
+        assert not core.version_newer("1.5.5.1", "1.5.6")
+        fake_releases = [
+            {"tag_name": "Mac-9.9", "draft": False, "prerelease": False,
+             "html_url": "https://example.com/mac", "body": "mac notes",
+             "assets": [{"name": "MaidongKTV-Mac-v9.9.zip", "size": 10,
+                         "browser_download_url": "https://example.com/mac.zip"}]},
+            {"tag_name": "9.9.9", "draft": False, "prerelease": True,
+             "html_url": "https://example.com/pre", "body": "pre",
+             "assets": [{"name": "KTV-Windows.-v9.9.9.exe", "size": 10,
+                         "browser_download_url": "https://example.com/pre.exe"}]},
+            {"tag_name": "1.5.7", "draft": False, "prerelease": False,
+             "html_url": "https://example.com/157", "body": "v1.5.7 notes",
+             "assets": [{"name": "KTV-Windows.-v1.5.7.exe", "size": 12345,
+                         "browser_download_url": "https://example.com/win157.exe"},
+                        {"name": "MaidongKTV-Mac-v1.3.zip", "size": 10,
+                         "browser_download_url": "https://example.com/mac13.zip"}]},
+        ]
+        info = core.select_windows_update(fake_releases, "1.5.6")
+        assert info and info["version"] == "1.5.7" and info["size"] == 12345, f"select got {info}"
+        assert core.select_windows_update(fake_releases, "1.5.7") is None
+        # 中文资产名也认
+        fake_cn = [dict(fake_releases[2], assets=[{
+            "name": "麦动KTV-Windows版-v1.5.8.exe", "size": 1,
+            "browser_download_url": "https://example.com/win158.exe"}])]
+        assert core.select_windows_update(fake_cn, "1.5.7")["version"] == "1.5.8"
+        # 下载校验：本地服务器发假 EXE，大小对得上落盘、对不上丢弃
+        blob = b"MZ" + os.urandom(50000)
+
+        class _UpdHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _UpdHandler)
+        _threading.Thread(target=server.serve_forever, daemon=True).start()
+        tmpd = tempfile.mkdtemp(prefix="update_selftest_")
+        try:
+            import requests as _rq
+
+            sess = _rq.Session()
+            sess.trust_env = False
+            good = {"version": "9.9.9", "size": len(blob),
+                    "url": f"http://127.0.0.1:{server.server_address[1]}/x.exe"}
+            pcts = []
+            path = core.download_update(good, tmpd, on_progress=pcts.append,
+                                        session=sess, logger=log)
+            assert os.path.basename(path) == "麦动KTV-Windows版-v9.9.9.exe"
+            assert os.path.getsize(path) == len(blob) and pcts and pcts[-1] == 100
+            bad = dict(good, version="9.9.10", size=len(blob) + 1)
+            try:
+                core.download_update(bad, tmpd, session=sess, logger=log)
+                raise AssertionError("size mismatch not rejected")
+            except core.UpdateDownloadError:
+                pass
+            assert not os.path.exists(
+                os.path.join(tmpd, "麦动KTV-Windows版-v9.9.10.exe"))
+            cancel = _threading.Event()
+            cancel.set()
+            try:
+                core.download_update(dict(good, version="9.9.11"), tmpd,
+                                     cancel_event=cancel, session=sess, logger=log)
+                raise AssertionError("cancel not honored")
+            except core.UpdateDownloadError as e:
+                assert "取消" in str(e)
+        finally:
+            server.shutdown()
+            shutil.rmtree(tmpd, ignore_errors=True)
+        slog("software update OK (version/asset select/download verify/cancel)")
+    except Exception as e:
+        slog(f"FAIL software update {type(e).__name__}: {e}")
         return finish(1)
 
     # 3c) 状态持久化往返（v1.1：写 state.json 再读回比对，不动用户真实状态则用临时控制器逻辑）
