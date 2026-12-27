@@ -129,14 +129,18 @@ def load_config():
         "local_dir": "",
         # v1.5.7：启动时自动检查软件更新（GitHub Releases，仅 Windows 版）
         "auto_update_check": True,
+        # v1.5.8：扫码点歌（局域网 HTTP 服务，手机扫码搜歌/点歌）。
+        # v1.1 曾按用户要求去掉手机遥控，v1.5.8 应网友要求加回；
+        # 默认开（只绑局域网地址），设置里可关。
+        "remote_enabled": True,
     }
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg.update(json.load(f))
     except (OSError, ValueError):
         pass
-    # v1.1 起去掉手机遥控：清掉旧配置键
-    for k in ("remote_port", "remote_enabled", "mic_volume"):
+    # 清掉已废弃的旧配置键（remote_enabled 是 v1.5.8 扫码点歌开关，保留）
+    for k in ("remote_port", "mic_volume"):
         cfg.pop(k, None)
     return cfg
 
@@ -652,10 +656,18 @@ class Controller(QObject):
             def prog(done, total):
                 self.download_progress.emit(sid, int(done * 100 / total) if total else 0)
 
-            # v1.5.6：下载超时/源站发公告等失败自动换源站重试（最多 3 次），
-            # 提示一律大白话，技术细节只进日志，不再弹 HTTPConnectionPool 原文。
+            # v1.5.6：下载超时/源站发公告等失败自动换源站重试，提示一律
+            # 大白话，技术细节只进日志，不再弹 HTTPConnectionPool 原文。
+            # v1.5.8：尝试次数按源池大小给（至少轮完整个源池一遍）；
+            # 取址成功但文件 404/公告/403（源已死）时该源沉底、立即换源，
+            # 且不消耗尝试次数——死源不吃活源的机会。总轮次另设上限防死循环。
             last_exc = None
-            for attempt in range(1, 4):
+            max_attempts = max(3, len(self.resolver.hosts))
+            max_rounds = max_attempts + len(self.resolver.hosts) + 2
+            attempt = 0
+            rounds = 0
+            while attempt < max_attempts and rounds < max_rounds:
+                rounds += 1
                 try:
                     url = self.resolver.resolve(song.get("musicno", ""), self.cfg.get("resolution", "720"))
                     core.download_song(url, dest, on_progress=prog, logger=log)
@@ -663,11 +675,17 @@ class Controller(QObject):
                     break
                 except Exception as e:
                     last_exc = e
-                    log(f"[download] attempt {attempt}/3 failed song={song.get('title')} "
-                        f"{type(e).__name__}: {e}")
+                    dead = core.is_source_dead_error(e)
+                    if not dead:
+                        # 整池取址失败（ResolveError）已轮完所有源，
+                        # 重试收益低、耗时长，计 3 次尝试，至多整池重试两轮
+                        attempt += 3 if isinstance(e, core.ResolveError) else 1
+                    log(f"[download] round {rounds} attempt {attempt}/{max_attempts} "
+                        f"{'source-dead, free retry' if dead else 'failed'} "
+                        f"song={song.get('title')} {type(e).__name__}: {e}")
                     # 把刚失败的源沉底，下一次取址优先试别的源
                     self.resolver.demote(self.resolver.last_host)
-                    if attempt < 3:
+                    if attempt < max_attempts and rounds < max_rounds:
                         self.status_msg.emit(
                             f"这首歌下载超时，已自动换个源站重试：《{song.get('title', '')}》")
             if last_exc is not None:
@@ -1389,6 +1407,346 @@ class DetachedVideoWindow(QWidget):
         super().closeEvent(event)
 
 
+# ─────────────────────── 扫码点歌（v1.5.8） ───────────────────────
+# 局域网 HTTP 服务：手机扫码打开点歌页，搜歌/点歌进已点队列/看已点列表。
+# 只绑局域网地址（不绑 0.0.0.0、不做公网映射），端口被占自动顺延，
+# 二维码内容就是实际地址。v1.1 曾去掉手机遥控，本次应网友要求加回，
+# 设置里可关（remote_enabled，默认开）。
+
+REMOTE_BASE_PORT = 8899
+
+
+def lan_ip():
+    """本机局域网 IPv4（私网段，排除回环/链路本地/Tailscale CGNAT 段）。"""
+    import socket
+
+    cands = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in cands:
+                cands.append(ip)
+    except OSError:
+        pass
+    if not cands:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            cands.append(s.getsockname()[0])
+            s.close()
+        except OSError:
+            pass
+
+    def is_lan(ip):
+        p = ip.split(".")
+        if len(p) != 4:
+            return False
+        try:
+            a, b = int(p[0]), int(p[1])
+        except ValueError:
+            return False
+        return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+    for ip in cands:
+        if is_lan(ip):
+            return ip
+    return None
+
+
+_REMOTE_PAGE = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>麦动KTV 手机点歌</title>
+<style>
+body{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;background:#14161c;color:#eef0f6;margin:0;padding:14px}
+h1{font-size:22px;color:#ffd94d;margin:4px 0 12px}
+.row{display:flex;gap:8px}
+input{flex:1;font-size:18px;padding:12px;border-radius:10px;border:1px solid #3d4364;background:#1b1e2b;color:#fff}
+button{font-size:17px;padding:12px 18px;border-radius:10px;border:none;background:#e6b800;color:#14161c;font-weight:bold}
+button.ghost{background:#252a3f;color:#eef0f6}
+.tabs{display:flex;gap:8px;margin:14px 0}
+.tabs button{flex:1}
+.song{display:flex;align-items:center;gap:10px;background:#1b1e2b;border-radius:12px;padding:12px;margin-bottom:10px}
+.song .t{flex:1;font-size:18px}
+.song .s{color:#9aa1b8;font-size:15px}
+#msg{position:fixed;left:14px;right:14px;bottom:16px;background:#e6b800;color:#14161c;
+font-size:17px;font-weight:bold;text-align:center;padding:14px;border-radius:12px;display:none}
+.empty{color:#9aa1b8;text-align:center;padding:30px 0;font-size:16px}
+</style></head><body>
+<h1>🎤 麦动KTV 手机点歌</h1>
+<div class="row"><input id="q" placeholder="输入歌名或歌手" enterkeyhint="search">
+<button onclick="search()">搜索</button></div>
+<div class="tabs"><button class="ghost" onclick="hot()">热门歌曲</button>
+<button class="ghost" onclick="queue()">已点列表</button></div>
+<div id="list"></div><div id="msg"></div>
+<script>
+var list=document.getElementById('list'),msg=document.getElementById('msg');
+function toast(t){msg.textContent=t;msg.style.display='block';
+setTimeout(function(){msg.style.display='none'},2200)}
+function esc(s){return String(s||'').replace(/[&<>"']/g,function(c){
+return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function render(songs,ordered){
+ if(!songs.length){list.innerHTML='<div class="empty">没有找到歌曲</div>';return}
+ list.innerHTML=songs.map(function(s,i){
+  var btn=ordered?'':'<button onclick="order(\\''+s.id+'\\')">点歌</button>';
+  var tag=s.now?'<span class="s">▶ 正在播放</span> ':'';
+  return '<div class="song"><div class="t">'+tag+esc(s.title)+
+   '<div class="s">'+esc(s.singer)+'</div></div>'+btn+'</div>'}).join('')}
+function get(u,cb){fetch(u).then(function(r){return r.json()}).then(cb)
+ .catch(function(){toast('连接电脑失败，请确认手机和电脑在同一 WiFi')})}
+function search(){var q=document.getElementById('q').value.trim();
+ if(!q){toast('先输入歌名或歌手');return}
+ get('/api/search?q='+encodeURIComponent(q),function(d){render(d.songs||[])})}
+function hot(){get('/api/hot',function(d){render(d.songs||[])})}
+function queue(){get('/api/queue',function(d){
+ var all=(d.current?[Object.assign({now:true},d.current)]:[]).concat(d.queue||[]);
+ if(!all.length){list.innerHTML='<div class="empty">已点列表是空的</div>';return}
+ render(all,true)})}
+function order(id){fetch('/api/order',{method:'POST',
+ headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id})})
+ .then(function(r){return r.json()}).then(function(d){toast(d.message||'点歌成功')})
+ .catch(function(){toast('点歌失败，请重试')})}
+document.getElementById('q').addEventListener('keydown',function(e){
+ if(e.key==='Enter')search()});
+hot();
+</script></body></html>"""
+
+
+class RemoteServer:
+    """扫码点歌 HTTP 服务（线程内运行；点歌走 Controller 队列，界面实时刷新）。"""
+
+    def __init__(self, controller):
+        self.controller = controller
+        self.httpd = None
+        self.thread = None
+        self.ip = None
+        self.port = None
+
+    @property
+    def url(self):
+        if self.ip and self.port:
+            return f"http://{self.ip}:{self.port}/"
+        return None
+
+    def start(self):
+        """启动服务；成功返回 url，失败（无局域网/端口全占）返回 None。"""
+        if self.httpd is not None:
+            return self.url
+        ip = lan_ip()
+        if not ip:
+            log("[remote] no LAN ip found, scan-to-order unavailable")
+            return None
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        controller = self.controller
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _json(self, obj, status=200):
+                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            @staticmethod
+            def _brief(song):
+                return {
+                    "id": song.get("id", ""),
+                    "title": song.get("title", ""),
+                    "singer": song.get("singer", ""),
+                }
+
+            def do_GET(self):
+                from urllib.parse import parse_qs, urlparse
+
+                u = urlparse(self.path)
+                try:
+                    if u.path in ("/", "/index.html"):
+                        body = _REMOTE_PAGE.encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif u.path == "/api/hot":
+                        songs = []
+                        if controller.db.open():
+                            songs = controller.db.hot_songs(0, 50)
+                        self._json({"songs": [self._brief(s) for s in songs]})
+                    elif u.path == "/api/search":
+                        q = (parse_qs(u.query).get("q") or [""])[0].strip()
+                        songs = []
+                        if q and controller.db.open():
+                            songs = controller.db.search_songs(q, 0, 50)
+                            if len(songs) < 10:
+                                seen = {s["id"] for s in songs}
+                                for s in controller.db.search_songs_by_singer(q, 0, 50):
+                                    if s["id"] not in seen:
+                                        songs.append(s)
+                        if q:
+                            try:
+                                songs = songs + controller.local_lib.search(q, 0, 20)
+                            except Exception:
+                                pass
+                        self._json({"songs": [self._brief(s) for s in songs[:60]]})
+                    elif u.path == "/api/queue":
+                        with controller._lock:
+                            cur = controller.current
+                            queue = list(controller.queue)
+                        self._json({
+                            "current": self._brief(cur) if cur else None,
+                            "queue": [self._brief(s) for s in queue],
+                        })
+                    else:
+                        self._json({"error": "not found"}, 404)
+                except Exception as e:
+                    log(f"[remote] GET {u.path} failed {type(e).__name__}: {e}")
+                    try:
+                        self._json({"error": "server error"}, 500)
+                    except Exception:
+                        pass
+
+            def do_POST(self):
+                from urllib.parse import urlparse
+
+                u = urlparse(self.path)
+                if u.path != "/api/order":
+                    self._json({"ok": False, "message": "接口不存在"}, 404)
+                    return
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n <= 0 or n > 65536:
+                        raise ValueError("bad length")
+                    data = json.loads(self.rfile.read(n).decode("utf-8"))
+                    song_id = str(data.get("id") or "")
+                except Exception:
+                    self._json({"ok": False, "message": "请求格式不对"}, 400)
+                    return
+                song = None
+                if song_id.startswith("local:"):
+                    song = controller.local_lib.song_by_id(song_id)
+                elif controller.db.open():
+                    song = controller.db.song_by_id(song_id)
+                if not song:
+                    self._json({"ok": False, "message": "没有找到这首歌"}, 404)
+                    return
+                ok, message = controller.add_to_queue(song)
+                if ok:
+                    controller.status_msg.emit(
+                        f"手机点歌：《{song.get('title', '')}》")
+                    log(f"[remote] ordered title={song.get('title')}")
+                self._json({"ok": ok, "message": message})
+
+        last_err = None
+        for port in range(REMOTE_BASE_PORT, REMOTE_BASE_PORT + 11):
+            try:
+                self.httpd = ThreadingHTTPServer((ip, port), Handler)
+                self.ip, self.port = ip, port
+                break
+            except OSError as e:
+                last_err = e
+                self.httpd = None
+        if self.httpd is None:
+            log(f"[remote] bind failed ip={ip} {type(last_err).__name__}: {last_err}")
+            return None
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.5},
+            daemon=True)
+        self.thread.start()
+        log(f"[remote] scan-to-order serving at {self.url}")
+        return self.url
+
+    def stop(self):
+        if self.httpd is not None:
+            try:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+            except Exception:
+                pass
+            self.httpd = None
+            self.ip = self.port = None
+            log("[remote] stopped")
+
+
+def qr_pixmap(text, size=320):
+    """生成二维码 QPixmap（qrcode 纯 Python 库，只取矩阵自己画，不依赖 PIL）。"""
+    import qrcode
+    from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+
+    qr = qrcode.QRCode(border=2)
+    qr.add_data(text)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    n = len(matrix)
+    img = QImage(size, size, QImage.Format_RGB32)
+    img.fill(QColor("#ffffff"))
+    cell = size / n
+    painter = QPainter(img)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor("#000000"))
+    for y, row in enumerate(matrix):
+        for x, dark in enumerate(row):
+            if dark:
+                painter.drawRect(int(x * cell), int(y * cell),
+                                 int(cell) + 1, int(cell) + 1)
+    painter.end()
+    return QPixmap.fromImage(img)
+
+
+class MarqueeBar(QWidget):
+    """全屏滚动字幕（v1.5.8）：正在播放 / 下一曲跑马灯，配色跟随皮肤。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(46)
+        self._text = ""
+        self._offset = 0
+        self._bg = "#1b1e2b"
+        self._fg = "#ffd94d"
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._step)
+        self._timer.start(30)
+
+    def set_skin(self, tokens):
+        self._bg = tokens["PANEL"]
+        self._fg = tokens["ACCENT_TEXT"]
+        self.update()
+
+    def set_text(self, text):
+        if text != self._text:
+            self._text = text
+            self._offset = 0
+            self.update()
+
+    def _step(self):
+        if self.isVisible() and self._text:
+            self._offset += 2
+            self.update()
+
+    def paintEvent(self, event):
+        from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(self._bg))
+        if not self._text:
+            return
+        font = QFont("Microsoft YaHei UI", 20)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(self._fg))
+        text_w = QFontMetrics(font).horizontalAdvance(self._text)
+        cycle = text_w + 240
+        x = self.width() - (self._offset % cycle)
+        y = (self.height() + QFontMetrics(font).ascent()) // 2 - 2
+        painter.drawText(x, y, self._text)
+        if x + text_w < self.width():
+            painter.drawText(x + cycle, y, self._text)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, controller):
         super().__init__()
@@ -1409,6 +1767,8 @@ class MainWindow(QMainWindow):
         self._video_detached = False  # v1.5.5：播放画面是否已分离
         self._video_window = None
         self._detached_video = None
+        self.remote = RemoteServer(controller)  # v1.5.8：扫码点歌服务
+        self._root_layout = None
         self.setWindowTitle(f"{APP_TITLE} v{VERSION}")
         self.setMinimumSize(1024, 640)
         self.resize(1280, 800)
@@ -1436,6 +1796,7 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(skin_stylesheet(self.cfg.get("skin") or "深色金"))
         central = QWidget()
         root = QVBoxLayout(central)
+        self._root_layout = root
         # v1.5.3：收紧边距/间距，给列表区省出纵向空间
         root.setContentsMargins(8, 8, 8, 6)
         root.setSpacing(8)
@@ -1450,8 +1811,18 @@ class MainWindow(QMainWindow):
         self.header_label = QLabel("麦动KTV")
         self.header_label.setStyleSheet("font-size:18px; font-weight:bold; color:#ffffff;")
         hlay.addWidget(self.header_label)
+        hlay.addStretch(1)
+        # v1.5.8：扫码点歌入口（弹窗显示二维码+地址）
+        self.btn_remote = QPushButton("扫码点歌")
+        self.btn_remote.clicked.connect(self._show_remote_dialog)
+        hlay.addWidget(self.btn_remote)
         self.header_bar = header_bar
         root.addWidget(header_bar)
+
+        # v1.5.8：全屏滚动字幕（窗口模式隐藏，全屏时在顶部功能栏下方）
+        self.marquee = MarqueeBar()
+        self.marquee.setVisible(False)
+        root.addWidget(self.marquee)
 
         # 上半区：视频（左） + 右侧面板（歌词 + 已点列表）
         self.top_splitter = QSplitter(Qt.Horizontal)
@@ -1605,6 +1976,8 @@ class MainWindow(QMainWindow):
             self.queue_title.setStyleSheet(f"font-size:15px;font-weight:bold;color:{tok['ACCENT_TEXT']};")
         if hasattr(self, "time_label"):
             self.time_label.setStyleSheet(f"font-size:15px;font-weight:bold;color:{tok['ACCENT_TEXT']};")
+        if hasattr(self, "marquee"):
+            self.marquee.set_skin(tok)
         if hasattr(self, "queue_list"):
             self._refresh_queue()
 
@@ -2136,6 +2509,15 @@ class MainWindow(QMainWindow):
         row.addStretch(1)
         box.addLayout(row)
 
+        # v1.5.8：扫码点歌开关（局域网服务；首次开防火墙弹窗请点允许）
+        row = QHBoxLayout()
+        self.remote_check = QCheckBox("开启扫码点歌（手机扫码搜歌、点歌）")
+        self.remote_check.setChecked(bool(self.cfg.get("remote_enabled", True)))
+        row.addWidget(self.remote_check)
+        row.addWidget(QLabel("手机和电脑需在同一局域网；首次使用防火墙弹窗请点「允许访问」"))
+        row.addStretch(1)
+        box.addLayout(row)
+
         b_save = QPushButton("保存设置")
         b_save.clicked.connect(self._save_settings)
         box.addWidget(b_save)
@@ -2247,6 +2629,8 @@ class MainWindow(QMainWindow):
         self._do_local_search(0)
         self.controller.start_local_scan(quiet_if_unset=True)
         self._refresh_history()
+        # v1.5.8：扫码点歌服务（默认开，设置可关；只绑局域网）
+        self._start_remote()
         # v1.5.7：启动后台检查软件更新（可关；连不上静默，不打扰）
         if not _IS_DARWIN and self.cfg.get("auto_update_check", True):
             QTimer.singleShot(
@@ -2424,6 +2808,15 @@ class MainWindow(QMainWindow):
         cur_txt = f"{cur.get('title', '')} - {cur.get('singer', '')}" if cur else "—"
         nxt_txt = f"{nxt.get('title', '')} - {nxt.get('singer', '')}" if nxt else "—"
         self.header_label.setText(f"当前：{cur_txt}　　下一首：{nxt_txt}")
+        # v1.5.8：全屏滚动字幕文本（无下一曲时只显示正在播放）
+        if hasattr(self, "marquee"):
+            if cur and nxt:
+                self.marquee.set_text(
+                    f"正在播放：{cur_txt}　　下一曲：{nxt_txt}")
+            elif cur:
+                self.marquee.set_text(f"正在播放：{cur_txt}")
+            else:
+                self.marquee.set_text("")
 
     # ── 播放 ──
     def _play_local(self, song):
@@ -2555,12 +2948,15 @@ class MainWindow(QMainWindow):
                         self.controller.play_immediately(_song)
             else:
                 self._idle_since = None
-        # 全屏时鼠标静止 3 秒自动隐藏控制条（光标轮询，mpv 嵌入窗口不转发鼠标事件）
+        # v1.5.8 全屏：功能栏在顶部，鼠标移到顶部唤出、闲置 3 秒自动隐藏
+        # （光标轮询，mpv 嵌入窗口不转发鼠标事件；滚动字幕常驻显示）
         if self._is_fullscreen:
             from PySide6.QtGui import QCursor
 
             cur_pos = QCursor.pos()
-            if self._last_cursor_pos is not None and cur_pos != self._last_cursor_pos:
+            moved = self._last_cursor_pos is not None and cur_pos != self._last_cursor_pos
+            in_top_zone = cur_pos.y() - self.geometry().top() <= 140
+            if moved and in_top_zone:
                 self._cursor_idle_s = 0.0
                 if not self.ctrl_widget.isVisible():
                     self.ctrl_widget.setVisible(True)
@@ -2596,6 +2992,12 @@ class MainWindow(QMainWindow):
         self.header_bar.setVisible(False)
         self.statusBar().setVisible(False)
         self.dl_progress.setVisible(False)
+        # v1.5.8：功能栏移到顶部（像安卓版），其下滚动字幕常驻
+        if self._root_layout is not None:
+            self._root_layout.removeWidget(self.ctrl_widget)
+            self._root_layout.insertWidget(0, self.ctrl_widget)
+        self.marquee.setVisible(True)
+        self._refresh_now()
         self.ctrl_widget.setVisible(True)
         self._cursor_idle_s = 0.0
         self.showFullScreen()
@@ -2608,6 +3010,12 @@ class MainWindow(QMainWindow):
         self.side_widget.setVisible(True)
         self.header_bar.setVisible(True)
         self.statusBar().setVisible(True)
+        # v1.5.8：功能栏回到底部，滚动字幕隐藏（窗口模式布局不变）
+        self.marquee.setVisible(False)
+        if self._root_layout is not None:
+            self._root_layout.removeWidget(self.ctrl_widget)
+            self._root_layout.insertWidget(
+                self._root_layout.count() - 1, self.ctrl_widget)
         self.ctrl_widget.setVisible(True)
         log("[ui] exit fullscreen")
 
@@ -2714,6 +3122,56 @@ class MainWindow(QMainWindow):
         self.dl_progress.setVisible(True)
         self.controller.start_catalog_download()
 
+    # ── 扫码点歌（v1.5.8） ──
+    def _start_remote(self):
+        if not self.cfg.get("remote_enabled", True):
+            return
+        url = self.remote.start()
+        if url:
+            self.statusBar().showMessage(f"扫码点歌已开启：{url}")
+        else:
+            self.statusBar().showMessage(
+                "扫码点歌未能启动（没找到局域网地址或端口被占用）")
+
+    def _show_remote_dialog(self):
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox
+
+        if not self.cfg.get("remote_enabled", True):
+            QMessageBox.information(
+                self, "扫码点歌",
+                "扫码点歌服务已关闭。\n请在「设置」里勾选「开启扫码点歌」并保存后重试。")
+            return
+        url = self.remote.url or self.remote.start()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("扫码点歌")
+        box = QVBoxLayout(dlg)
+        if url:
+            try:
+                qr_label = QLabel()
+                qr_label.setPixmap(qr_pixmap(url, 320))
+                qr_label.setAlignment(Qt.AlignCenter)
+                box.addWidget(qr_label)
+            except Exception as e:
+                log(f"[remote] qr render failed {type(e).__name__}: {e}")
+            addr = QLabel(f"手机扫码，或在浏览器打开：\n{url}")
+            addr.setAlignment(Qt.AlignCenter)
+            addr.setStyleSheet("font-size:17px; font-weight:bold;")
+            box.addWidget(addr)
+            hint = QLabel(
+                "手机和电脑要在同一个 WiFi/局域网。\n"
+                "首次使用若 Windows 防火墙弹窗，请点「允许访问」。")
+            hint.setAlignment(Qt.AlignCenter)
+            box.addWidget(hint)
+        else:
+            box.addWidget(QLabel(
+                "扫码点歌未能启动：没找到局域网地址，或端口被占用。\n"
+                "请确认电脑已连上局域网/WiFi 后重试。"))
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dlg.reject)
+        buttons.accepted.connect(dlg.accept)
+        box.addWidget(buttons)
+        dlg.exec()
+
     # ── 设置 ──
     def _browse_cache(self):
         d = QFileDialog.getExistingDirectory(self, "选择歌曲缓存目录", self.cache_edit.text())
@@ -2740,7 +3198,14 @@ class MainWindow(QMainWindow):
             self._apply_skin(self.cfg["skin"])
         if hasattr(self, "auto_random_check"):
             self.cfg["auto_random"] = bool(self.auto_random_check.isChecked())
+        if hasattr(self, "remote_check"):
+            self.cfg["remote_enabled"] = bool(self.remote_check.isChecked())
         save_config(self.cfg)
+        # v1.5.8：扫码点歌开关保存后立即生效
+        if self.cfg.get("remote_enabled", True):
+            self._start_remote()
+        else:
+            self.remote.stop()
         os.makedirs(self.cfg["cache_dir"], exist_ok=True)
         if self.player and self.controller.current:
             self.player.apply_vocal(self.controller.current)
@@ -2774,12 +3239,33 @@ class MainWindow(QMainWindow):
             self._heartbeat.stop()
         except Exception:
             pass
+        try:
+            self.remote.stop()
+        except Exception:
+            pass
         if self.player:
             self.player.terminate()
         super().closeEvent(event)
 
 
 # ─────────────────────── --selftest ───────────────────────
+
+def _selftest_download_probe(url, slog):
+    """取址成功后的文件探活（只读前 64KB）；True=真歌文件可达。"""
+    from urllib.parse import urlparse
+
+    try:
+        with core.direct_session().get(url, stream=True, timeout=30) as r:
+            chunk = next(r.iter_content(65536), b"")
+            slog(f"download probe HTTP {r.status_code} len={r.headers.get('Content-Length')} got={len(chunk)} host={urlparse(url).netloc}")
+            if r.status_code != 200 or len(chunk) == 0:
+                slog("FAIL download probe")
+                return False
+    except Exception as e:
+        slog(f"FAIL download probe {type(e).__name__}: {e}")
+        return False
+    return True
+
 
 def run_selftest():
     """无界面自测：曲库版本/下载、DB 搜索、取址、下载探活、mpv 初始化。退出码 0=通过。"""
@@ -2977,9 +3463,21 @@ def run_selftest():
         assert not core.validate_song_url("http://wb66.cn/abc/10188555.ts", mno), "announcement url accepted"
         assert not core.validate_song_url(f"http://x.wb66.cn/{mno}.ts", mno), "announcement subdomain accepted"
         assert not core.validate_song_url("http://cdn.example.com/cloud-song/99999999.ts", mno), "wrong musicno accepted"
-        assert core.DEFAULT_HOSTS[0] == "http://e.ac19.cn", f"hosts={core.DEFAULT_HOSTS}"
-        for _bad in ("mm.kk456.top", "z.w345.my", "b.sktv.top", "desktok.top"):
-            assert not any(_bad in h for h in core.DEFAULT_HOSTS), f"dead host still listed: {_bad}"
+        # v1.5.8 源池：w345.my 主源，e.ac19.cn 后备，历史上出过真歌的
+        # 源全在池里快速轮转（试用窗口轮转时靠轮转命中活源）
+        assert core.DEFAULT_HOSTS[0] == "http://w345.my", f"hosts={core.DEFAULT_HOSTS}"
+        assert core.DEFAULT_HOSTS[1] == "http://e.ac19.cn", f"hosts={core.DEFAULT_HOSTS}"
+        assert len(core.DEFAULT_HOSTS) >= 5, f"hosts={core.DEFAULT_HOSTS}"
+        assert not core.validate_song_url(f"http://gz.ac16.vip/{mno}.ts", mno), "ad url accepted"
+        # v1.5.8：文件 404/公告判为源已死（换源不耗尝试次数），超时不算
+        import requests as _rq2
+
+        _resp = _rq2.Response()
+        _resp.status_code = 404
+        assert core.is_source_dead_error(_rq2.HTTPError(response=_resp))
+        assert core.is_source_dead_error(core.AnnouncementFileError("x"))
+        assert not core.is_source_dead_error(_rq2.Timeout("x"))
+        assert core.RESOLVE_TIMEOUT_S <= 5
         # 取址换源：第一源发公告地址必须被拒并沉底，第二源真歌地址通过
         rsv = core.SongUrlResolver(logger=log)
         _hosts = list(rsv.hosts)
@@ -3209,27 +3707,22 @@ def run_selftest():
         return finish(1)
 
     # 4) 取址 + 下载探活（只读前 64KB）
+    # v1.5.8：源站对出口 IP 有试用窗口，窗口到期时整池取址失败属外部
+    # 环境问题（换 IP/等窗口轮转即恢复），记 WARN 不判自测失败；取址
+    # 逻辑本身已由上面的公告守卫/换源模拟覆盖。取到地址但文件下不来
+    # （如 zk 文件 404）仍判失败——那是源池质量问题，要暴露。
     resolver = core.SongUrlResolver(logger=log)
+    url = None
     try:
         url = resolver.resolve(song["musicno"], cfg.get("resolution", "720"))
     except core.ResolveError as e:
-        slog(f"FAIL resolve: {e}")
-        return finish(1)
-    from urllib.parse import urlparse
-
-    import requests as _rq
-
-    try:
-        with core.direct_session().get(url, stream=True, timeout=30) as r:
-            chunk = next(r.iter_content(65536), b"")
-            slog(f"download probe HTTP {r.status_code} len={r.headers.get('Content-Length')} got={len(chunk)} host={urlparse(url).netloc}")
-            if r.status_code != 200 or len(chunk) == 0:
-                slog("FAIL download probe")
-                return finish(1)
-    except Exception as e:
-        slog(f"FAIL download probe {type(e).__name__}: {e}")
-        return finish(1)
-
+        slog(f"WARN resolve unavailable (source pool exhausted, non-fatal): {e}")
+    if url is None:
+        pass
+    else:
+        _probe_ok = _selftest_download_probe(url, slog)
+        if not _probe_ok:
+            return finish(1)
     # 5) mpv 初始化（无头）
     try:
         import mpv

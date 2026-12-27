@@ -26,7 +26,7 @@ from urllib.parse import quote, urlparse
 import requests
 
 APP_NAME = "MaidongKTVWin"
-APP_VERSION = "1.5.7"
+APP_VERSION = "1.5.8"
 
 # ── 曲库同步（MuseDbSync.kt 镜像） ──────────────────────────────
 RSA_PUB_B64 = (
@@ -58,19 +58,34 @@ FALLBACK_MAC = "ae60e9547958"
 # do.php 返回 code=-1；同后台入口 e.ac19.cn 三首实测全真歌、全量下载
 # 解密正常，升为主源；w345.my 当日实测真歌作后备；zk 留第三位
 # （恢复后自动可用，公告/demo 地址有 validate_song_url 挡着）。
+# 2026-12-27 晚源池衰竭（v1.5.8）：e.ac19.cn 中午正常、晚上风控 403
+# （飞牛/台式机两网一致）；w345.my 飞牛取址+真歌正常、台式机超时/公告；
+# zk 取址成功但文件 404；desktok.top 超时；旧源 w.w345.my 403、
+# mm.kk456.top 公告。电视版 JS 热更新（Gitee weishilong / gitea
+# zijunchiang 两份现行 ktv_api.js）HOSTS 仍只有 zk.ktv1.top:6677，
+# 无新源。源站对出口 IP 有「试用窗口」（电视版 Eac19WindowGuard 实测
+# 约 10 分钟，额度记在出口 IP 上），窗口轮转时各源时好时坏——v1.5.8
+# 把历史上出过真歌的源全放回池里快速轮转：w345.my 升主源，e.ac19.cn
+# 降后备（风控自愈后成功置顶机制让它自动回来），desktok.top、zk、
+# w.w345.my、mm.kk456.top 依次沉底后备（失败都快：403/公告校验即拒/
+# 文件 404 换源不耗尝试次数，见 Controller._download_worker）。
 DEFAULT_HOSTS = [
-    "http://e.ac19.cn",
     "http://w345.my",
+    "http://e.ac19.cn",
+    "http://desktok.top",
     "http://zk.ktv1.top:6677",
+    "http://w.w345.my",
+    "http://mm.kk456.top",
 ]
-RESOLVE_TIMEOUT_S = 8          # 单次请求超时（与安卓版一致）
-RESOLVE_BUDGET_S = 60          # 取址总预算，超预算停链
+RESOLVE_TIMEOUT_S = 5          # i.php 取 token 超时（v1.5.8 由 8 秒收紧，死源更快轮转）
+RESOLVE_DO_TIMEOUT_S = 12      # do.php 取址超时（源站慢时 do.php 可达十几秒，给足）
+RESOLVE_BUDGET_S = 60          # 取址总预算下限；实际预算保证轮完整个源池一遍
 
 # 「版本停用公告」文件特征（2026-12-13 实测）：无论点哪首歌都返回同一
 # 文件，大小恒为 18,248,220 字节、明文 TS。缓存清理与下载后校验都按
 # 这个精确大小识别，只删/拒这个大小，绝不误删真歌。
 ANNOUNCE_FILE_SIZE = 18248220
-ANNOUNCE_URL_HOSTS = ("wb66.cn", "ai679.cn")
+ANNOUNCE_URL_HOSTS = ("wb66.cn", "ai679.cn", "ac16.vip")
 
 # ── 心跳（MainActivity.sendDeviceHeartbeat 镜像） ────────────────
 LEGACY_PACKAGE = "com.origjoy.local.ktv"
@@ -462,6 +477,19 @@ class AnnouncementFileError(Exception):
     """下载回来的文件是源站下发的「版本停用公告」（精确大小命中），不是真歌。"""
 
 
+def is_source_dead_error(exc):
+    """下载阶段「源已死」类失败：公告文件，或文件 HTTP 403/404/410。
+
+    v1.5.8：这类失败说明刚用的源给不出真歌文件（如 zk 取址成功但文件
+    404），应立即沉底换源重试，且不消耗每首歌的尝试次数——死源不该
+    把活源的尝试机会吃掉。超时/断连等网络类失败仍计次数。
+    """
+    if isinstance(exc, AnnouncementFileError):
+        return True
+    resp = getattr(exc, "response", None)
+    return getattr(resp, "status_code", None) in (403, 404, 410)
+
+
 def validate_song_url(url, musicno):
     """校验取址结果真是所点歌曲（v1.5.6 公告事故修复）。
 
@@ -598,7 +626,9 @@ class SongUrlResolver:
             f"&musicno={musicno}&resolution={resolution}&sn={self.sn}&time={ts}&token={token}"
         )
         sign = md5hex(params + SDK_KEY)
-        status, body = clean_get(f"{host}/music/do.php?{params}&sign={sign}")
+        status, body = clean_get(
+            f"{host}/music/do.php?{params}&sign={sign}",
+            timeout=RESOLVE_DO_TIMEOUT_S)
         if status == 403:
             self.saw_risk_403 = True
             log_line(self.logger, f"[resolve] do.php HTTP 403 (risk) host={host}")
@@ -616,14 +646,23 @@ class SongUrlResolver:
         return j.get("data") or None
 
     def resolve(self, musicno, resolution="720"):
-        """返回播放/下载 URL；全部失败抛 ResolveError。总预算 RESOLVE_BUDGET_S 秒。"""
+        """返回播放/下载 URL；全部失败抛 ResolveError。
+
+        总预算至少保证轮完整个源池一遍（每源 token+do.php 两次请求、
+        每次至多 RESOLVE_TIMEOUT_S），源池变大时预算自动放大，不会
+        还没试到活源就因预算耗尽停链（v1.5.8）。
+        """
         if not musicno:
             raise ResolveError("缺少歌曲编号")
         t0 = time.time()
         last_err = "no-source"
         self.saw_risk_403 = False
+        self.last_host = ""
+        budget = max(
+            RESOLVE_BUDGET_S,
+            len(self.hosts) * (RESOLVE_TIMEOUT_S + RESOLVE_DO_TIMEOUT_S) + 15)
         for host in list(self.hosts):
-            if time.time() - t0 > RESOLVE_BUDGET_S:
+            if time.time() - t0 > budget:
                 last_err = "budget-exceeded"
                 break
             try:
