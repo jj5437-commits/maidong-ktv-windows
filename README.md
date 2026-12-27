@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/jj5437-commits/maidong-ktv-windows?label=%E6%9C%80%E6%96%B0%E7%89%88)](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest)
 [![下载](https://img.shields.io/github/downloads/jj5437-commits/maidong-ktv-windows/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F)](https://github.com/jj5437-commits/maidong-ktv-windows/releases)
 
-[⬇️ 下载 Windows 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.6) · [⬇️ 下载 macOS 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/Mac-1.2) · [原项目（安卓电视版）](https://github.com/ktv668899/maidong-ktv)
+[⬇️ 下载 Windows 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.7) · [⬇️ 下载 macOS 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/Mac-1.2) · [原项目（安卓电视版）](https://github.com/ktv668899/maidong-ktv)
 
 </div>
 
@@ -62,7 +62,7 @@
 
 ### Windows
 
-1. 到 [Windows v1.5.6 发布页](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.6) 下载 `KTV-Windows.-v1.5.6.exe`
+1. 到 [Windows v1.5.7 发布页](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.7) 下载 `KTV-Windows.-v1.5.7.exe`
 2. 双击运行。首次启动会提示下载曲库（约 430MB，解压后约 1GB，
    存 `%LOCALAPPDATA%\MaidongKTVWin\`）
 3. 搜歌 → 点歌 → 开唱
@@ -70,7 +70,7 @@
 > 歌曲缓存默认在 `%LOCALAPPDATA%\MaidongKTVWin\cloud-song\`，设置里可改目录。
 > 本地曲库：在「设置」里填本地 MV 文件夹路径（保存后自动扫描），
 > 之后在「本地」页签点歌；文件夹内容变化后点「重新扫描」即可。
-> 自测：`KTV-Windows.-v1.5.6.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
+> 自测：`KTV-Windows.-v1.5.7.exe --selftest`，日志在 `%LOCALAPPDATA%\MaidongKTVWin\logs\selftest.log`
 
 ### macOS（Apple Silicon）
 
