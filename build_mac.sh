@@ -1,6 +1,6 @@
 #!/bin/bash
 # MaidongKTV macOS build (run ON the Mac mini, in the folder with maidong_win.py).
-# Produces dist/MaidongKTV-Mac-v1.2.app (onedir, windowed).
+# Produces dist/MaidongKTV-Mac-v1.3.app (onedir, windowed).
 # Requires: Homebrew python@3.11 + mpv (brew install python@3.11 mpv).
 set -e
 cd "$(dirname "$0")"
@@ -51,11 +51,11 @@ ADDARGS="--add-binary $LIBMPV:."
 
 echo "[build] PyInstaller..."
 ./venv/bin/python -m PyInstaller --noconfirm --windowed --onedir \
-  --name "MaidongKTV-Mac-v1.2" \
+  --name "MaidongKTV-Mac-v1.3" \
   $ADDARGS $ICONARGS \
   --hidden-import mpv maidong_win.py
 
-APP="dist/MaidongKTV-Mac-v1.2.app"
+APP="dist/MaidongKTV-Mac-v1.3.app"
 
 # PyInstaller 会把 brew 的 libmpv.dylib（符号链接）和 libmpv.2.dylib（实体）
 # 各复制一份进 Contents/Frameworks，两个文件同时加载会报 ObjC 类重复、
@@ -71,7 +71,7 @@ codesign --verify --deep "$APP" && echo "sign OK"
 # 不碰真实数据目录——旧版可能正在运行，队列/state 不能动。
 if [ -n "$SELFTEST_HOME" ]; then
   echo "[selftest] $APP (HOME=$SELFTEST_HOME)"
-  HOME="$SELFTEST_HOME" "$APP/Contents/MacOS/MaidongKTV-Mac-v1.2" --selftest
+  HOME="$SELFTEST_HOME" "$APP/Contents/MacOS/MaidongKTV-Mac-v1.3" --selftest
   echo "SELFTEST exit: $?"
 else
   echo "[selftest] skipped (SELFTEST_HOME not set)"

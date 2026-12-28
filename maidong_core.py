@@ -1744,19 +1744,25 @@ def ensure_decrypted(path, logger=None):
     return False
 
 
-# ────────────────────────── 软件自动更新（v1.5.7） ──────────────────────────
-# 启动后台查 GitHub Releases，有新 Windows 版弹窗提示，用户确认后下载
-# 新 EXE（带进度、可取消、校验大小），启动新版退出旧版。只认 Windows
-# 资产：本地文件名是「麦动KTV-Windows版-vX.Y.Z.exe」，但 GitHub 会把
-# 中文字符剥掉，实际资产名形如「KTV-Windows.-v1.5.6.exe」（实测），
-# 两种都认；Mac 的 .zip 永不当更新。访问走直连（direct_session），
-# 连不上静默跳过（自动检查）/大白话提示（手动检查）。
+# ────────────────────────── 软件自动更新（v1.5.7 / Mac v1.3） ──────────────────────────
+# 启动后台查 GitHub Releases，有新版弹窗提示，用户确认后下载（带进度、
+# 可取消、校验大小），启动新版退出旧版。Windows 只认 Windows 资产：
+# 本地文件名是「麦动KTV-Windows版-vX.Y.Z.exe」，但 GitHub 会把中文字符
+# 剥掉，实际资产名形如「KTV-Windows.-v1.5.6.exe」（实测），两种都认。
+# Mac 只认「MaidongKTV-Mac-vX.Y.zip」资产，下载后解压去隔离属性装到
+# /Applications（无权限退 ~/Downloads）。两平台资产互不当更新。
+# 访问走直连（direct_session），连不上静默跳过（自动检查）/大白话
+# 提示（手动检查）。
 
 GITHUB_REPO = "jj5437-commits/maidong-ktv-windows"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=20"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 _WINDOWS_ASSET_RE = re.compile(
     r"(?:麦动KTV-Windows版|KTV-Windows\.?|MaidongKTV-Win)-v(\d+(?:\.\d+){2,3})\.exe$",
+    re.IGNORECASE,
+)
+_MAC_ASSET_RE = re.compile(
+    r"MaidongKTV-Mac-v(\d+(?:\.\d+){1,3})\.zip$",
     re.IGNORECASE,
 )
 
@@ -1779,10 +1785,10 @@ def version_newer(candidate, current):
     return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
 
 
-def select_windows_update(releases, current_version):
-    """从 GitHub releases 列表里挑最高的、比当前新的 Windows 版资产。
+def _select_update(releases, current_version, asset_re):
+    """从 GitHub releases 列表里挑最高的、比当前新的指定平台资产。
 
-    跳过 draft/prerelease 与 Mac 资产；没有更新返回 None。
+    跳过 draft/prerelease；没有更新返回 None。
     返回 dict：version/name/size/url/notes/page_url/tag。
     """
     best = None
@@ -1791,7 +1797,7 @@ def select_windows_update(releases, current_version):
             continue
         for asset in rel.get("assets") or []:
             name = asset.get("name") or ""
-            m = _WINDOWS_ASSET_RE.search(name)
+            m = asset_re.search(name)
             if not m:
                 continue
             ver = m.group(1)
@@ -1812,8 +1818,18 @@ def select_windows_update(releases, current_version):
     return best
 
 
-def check_windows_update(current_version=APP_VERSION, session=None, logger=None):
-    """查 GitHub 有无新 Windows 版。返回 (status, info)。
+def select_windows_update(releases, current_version):
+    """挑最高的、比当前新的 Windows 版资产（Mac .zip 不算）。"""
+    return _select_update(releases, current_version, _WINDOWS_ASSET_RE)
+
+
+def select_mac_update(releases, current_version):
+    """挑最高的、比当前新的 Mac 版资产（Windows EXE 不算）。"""
+    return _select_update(releases, current_version, _MAC_ASSET_RE)
+
+
+def _check_update(current_version, select_fn, session=None, logger=None):
+    """查 GitHub 有无新版。返回 (status, info)。
 
     status: "update"（info 为更新信息）/ "latest"（已是最新）/
     "error"（连不上或接口异常，info 为大白话原因）。不抛异常。
@@ -1829,7 +1845,7 @@ def check_windows_update(current_version=APP_VERSION, session=None, logger=None)
         if r.status_code != 200:
             log_line(logger, f"[update] check HTTP {r.status_code}")
             return "error", "检查更新失败：连不上 GitHub，请检查网络后重试"
-        info = select_windows_update(r.json(), current_version)
+        info = select_fn(r.json(), current_version)
         if info:
             log_line(logger, f"[update] new version {info['version']} asset={info['name']}")
             return "update", info
@@ -1839,16 +1855,29 @@ def check_windows_update(current_version=APP_VERSION, session=None, logger=None)
         return "error", "检查更新失败：连不上 GitHub，请检查网络后重试"
 
 
+def check_windows_update(current_version=APP_VERSION, session=None, logger=None):
+    """查 GitHub 有无新 Windows 版。返回 (status, info)，见 _check_update。"""
+    return _check_update(current_version, select_windows_update, session, logger)
+
+
+def check_mac_update(current_version, session=None, logger=None):
+    """查 GitHub 有无新 Mac 版。返回 (status, info)，见 _check_update。"""
+    return _check_update(current_version, select_mac_update, session, logger)
+
+
 def download_update(info, dest_dir, on_progress=None, cancel_event=None,
                     session=None, logger=None):
-    """下载新版 EXE 到 dest_dir（新文件名，不覆盖正在运行的 exe）。
+    """下载新版到 dest_dir（Windows 新 EXE 文件名不覆盖运行中的 exe；
+    Mac 用资产原名 MaidongKTV-Mac-vX.Y.zip）。
 
     on_progress(pct:int)。cancel_event 置位即取消。下载完校验大小与
     Release 资产一致才改名落盘；失败/取消删 .part 并抛
     UpdateDownloadError 大白话。成功返回最终文件路径。
     """
     os.makedirs(dest_dir, exist_ok=True)
-    final_name = f"麦动KTV-Windows版-v{info['version']}.exe"
+    asset_name = info.get("name") or ""
+    final_name = asset_name if asset_name.lower().endswith(".zip") \
+        else f"麦动KTV-Windows版-v{info['version']}.exe"
     final_path = os.path.join(dest_dir, final_name)
     expected = int(info.get("size") or 0)
     if expected > 0 and os.path.isfile(final_path) \
@@ -1898,6 +1927,65 @@ def download_update(info, dest_dir, on_progress=None, cancel_event=None,
     if on_progress:
         on_progress(100)
     return final_path
+
+
+def install_mac_update(zip_path, apps_dir="/Applications", fallback_dir=None,
+                       logger=None):
+    """Mac 版：解压新版 zip 并安装 .app（Mac v1.3 自动更新）。
+
+    用 ditto 解压/拷贝（保 .app 内的符号链接与执行权限，zipfile 会
+    弄坏包结构），装好后去掉 com.apple.quarantine 隔离属性免
+    Gatekeeper 拦截。新版 .app 名带版本号、与旧版并排，不覆盖正在
+    运行的旧版。/Applications 无写权限时退到 fallback_dir（默认
+    ~/Downloads），由用户手动拖到「应用程序」。
+    返回 (app 路径, 是否装进 apps_dir)；失败抛 UpdateDownloadError。
+    """
+    import subprocess
+    import tempfile
+
+    tmpd = tempfile.mkdtemp(prefix="maidong_update_")
+    try:
+        r = subprocess.run(["ditto", "-x", "-k", zip_path, tmpd],
+                           capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            log_line(logger, f"[update] unzip failed rc={r.returncode} "
+                             f"{(r.stderr or '').strip()[:200]}")
+            raise UpdateDownloadError(
+                "新版解压失败，请重新下载，或到发布页手动下载")
+        apps = [os.path.join(tmpd, n) for n in sorted(os.listdir(tmpd))
+                if n.endswith(".app")]
+        if not apps:
+            raise UpdateDownloadError(
+                "新版安装包里没找到程序，请到发布页手动下载")
+        src = apps[0]
+        name = os.path.basename(src)
+        targets = [(apps_dir, True),
+                   (fallback_dir or os.path.expanduser("~/Downloads"), False)]
+        last_err = None
+        for dest_dir, to_apps in targets:
+            dest = os.path.join(dest_dir, name)
+            try:
+                os.makedirs(dest_dir, exist_ok=True)
+                if os.path.exists(dest):
+                    shutil.rmtree(dest)
+                r = subprocess.run(["ditto", src, dest],
+                                   capture_output=True, text=True, timeout=600)
+                if r.returncode != 0:
+                    raise OSError((r.stderr or "ditto failed").strip()[:200])
+                # 去隔离属性（失败不致命：至多首次打开时系统多问一句）
+                subprocess.run(["xattr", "-dr", "com.apple.quarantine", dest],
+                               capture_output=True, timeout=120)
+                log_line(logger, f"[update] installed {dest} to_apps={to_apps}")
+                return dest, to_apps
+            except Exception as e:
+                last_err = e
+                log_line(logger, f"[update] install to {dest_dir} failed "
+                                 f"{type(e).__name__}: {e}")
+                shutil.rmtree(dest, ignore_errors=True)
+        raise UpdateDownloadError(
+            f"新版安装失败（{last_err}），请到发布页手动下载安装")
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
 
 
 def _remove_quiet(path):

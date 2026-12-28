@@ -22,9 +22,11 @@ import time
 # 则用 brew 的 /opt/homebrew/opt/mpv/lib。找不到也不在这里报错，
 # 留给 Player 初始化时报（带平台指引）。
 _IS_DARWIN = sys.platform == "darwin"
-# macOS 版独立编号：从 v1.0 起（功能与 Windows v1.5.4 对齐，版本号不跟 Windows 走）。
-# v1.1：新增本地曲库（本地 MV 文件夹）。
-MAC_VERSION = "1.2"
+# macOS 版独立编号：从 v1.0 起（功能与 Windows 版对齐，版本号不跟 Windows 走）。
+# v1.1：新增本地曲库（本地 MV 文件夹）。v1.2：与 Windows v1.5.6 同步公告修复。
+# v1.3：与 Windows v1.5.8 同步（历史记录/曲库断点续传/源池快速轮转/
+# 扫码点歌/全屏顶部滚动字幕）+ Mac 版自动更新。
+MAC_VERSION = "1.3"
 
 
 def _preload_libmpv(base):
@@ -292,6 +294,7 @@ class Controller(QObject):
     update_progress = Signal(int)          # v1.5.7：更新下载进度 pct
     update_downloaded = Signal(str, dict)  # v1.5.7：新版已下载 (path, info)
     update_failed = Signal(str)            # v1.5.7：更新下载失败大白话
+    update_installed = Signal(str, dict, bool)  # Mac v1.3：新版已安装 (app路径, info, 是否在/Applications)
 
     def __init__(self, cfg):
         super().__init__()
@@ -785,23 +788,22 @@ class Controller(QObject):
             except OSError:
                 pass
 
-    # ── 软件自动更新（v1.5.7，仅 Windows 版） ──
+    # ── 软件自动更新（v1.5.7 Windows / Mac v1.3） ──
     def check_update_async(self, manual=False):
         """后台查 GitHub 新版。自动检查连不上静默；手动检查给大白话结果。"""
-        if _IS_DARWIN:
-            if manual:
-                self.update_status.emit("macOS 版请到 GitHub 发布页查看更新")
-            return
         threading.Thread(target=self._update_check_worker, args=(manual,),
                          daemon=True).start()
 
     def _update_check_worker(self, manual):
-        status, info = core.check_windows_update(core.APP_VERSION, logger=log)
+        if _IS_DARWIN:
+            status, info = core.check_mac_update(MAC_VERSION, logger=log)
+        else:
+            status, info = core.check_windows_update(core.APP_VERSION, logger=log)
         if status == "update":
             self.update_available.emit(info, manual)
         elif manual:
             self.update_status.emit(
-                f"已是最新版（v{core.APP_VERSION}）" if status == "latest"
+                f"已是最新版（v{VERSION}）" if status == "latest"
                 else str(info))
         # 自动检查失败/已是最新：静默，不打扰唱歌
 
@@ -831,6 +833,27 @@ class Controller(QObject):
                 "新版下载失败，请检查网络后重试，也可以到发布页手动下载")
         finally:
             self._update_downloading = False
+
+    def install_mac_update_async(self, zip_path, info):
+        """Mac 版：后台解压安装新版 .app（去隔离属性，装 /Applications）。"""
+        threading.Thread(target=self._mac_install_worker,
+                         args=(zip_path, info), daemon=True).start()
+
+    def _mac_install_worker(self, zip_path, info):
+        try:
+            app_path, to_apps = core.install_mac_update(zip_path, logger=log)
+            # 装好后删掉下载的 zip，不留垃圾
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
+            self.update_installed.emit(app_path, info, to_apps)
+        except core.UpdateDownloadError as e:
+            self.update_failed.emit(str(e))
+        except Exception as e:
+            log(f"[update] mac install failed {type(e).__name__}: {e}")
+            self.update_failed.emit(
+                "新版安装失败，请到发布页手动下载安装")
 
 
 # ─────────────────────── 歌词（sidecar .lrc） ───────────────────────
@@ -2229,9 +2252,9 @@ class MainWindow(QMainWindow):
         notes = (info.get("notes") or "").strip()
         if len(notes) > 1200:
             notes = notes[:1200] + "…"
-        text = (f"发现新版 v{info['version']}（当前 v{core.APP_VERSION}）。"
+        text = (f"发现新版 v{info['version']}（当前 v{VERSION}）。"
                 f"\n\n{notes}" if notes else
-                f"发现新版 v{info['version']}（当前 v{core.APP_VERSION}）。")
+                f"发现新版 v{info['version']}（当前 v{VERSION}）。")
         box = QMessageBox(self)
         box.setWindowTitle("软件更新")
         box.setText(text)
@@ -2242,8 +2265,13 @@ class MainWindow(QMainWindow):
             self._start_update_download(info)
 
     def _update_dest_dir(self):
-        """新 EXE 下载目录：当前 exe 旁（新文件名不覆盖运行中的 exe）；
-        不可写时退到临时目录。返回 (目录, 是否临时目录)。"""
+        """新版下载目录：Windows 放当前 exe 旁（新文件名不覆盖运行中的
+        exe），不可写退临时目录；Mac 放数据目录 updates/（zip 装完即删）。
+        返回 (目录, 是否临时目录)。"""
+        if _IS_DARWIN:
+            d = os.path.join(DATA_DIR, "updates")
+            os.makedirs(d, exist_ok=True)
+            return d, False
         if getattr(sys, "frozen", False):
             exe_dir = os.path.dirname(os.path.abspath(sys.executable))
             try:
@@ -2291,6 +2319,15 @@ class MainWindow(QMainWindow):
             self._update_progress_dlg = None
 
     def _on_update_downloaded(self, path, info):
+        if _IS_DARWIN:
+            # Mac 版：下载完直接解压安装（进度条转不确定模式，不可取消）
+            dlg = getattr(self, "_update_progress_dlg", None)
+            if dlg is not None:
+                dlg.setLabelText(f"正在安装新版 v{info['version']}…")
+                dlg.setRange(0, 0)
+                dlg.setCancelButton(None)
+            self.controller.install_mac_update_async(path, info)
+            return
         self._close_update_progress()
         where = f"\n\n新版文件在：{path}" if getattr(
             self, "_update_dest_is_temp", False) else ""
@@ -2314,6 +2351,40 @@ class MainWindow(QMainWindow):
             self.close()
         else:
             self.statusBar().showMessage(f"新版已下载：{path}")
+
+    def _on_update_installed(self, app_path, info, to_apps):
+        """Mac 版新版已安装：装进 /Applications 则问是否启动新版；
+        退到 ~/Downloads 则大白话提示手动拖。"""
+        self._close_update_progress()
+        if not to_apps:
+            QMessageBox.information(
+                self, "软件更新",
+                f"新版 v{info['version']} 已下载到：\n{app_path}\n\n"
+                "没能直接装进「应用程序」（权限不足），"
+                "请把这个程序拖到「应用程序」文件夹后再打开。")
+            self.statusBar().showMessage(f"新版已下载：{app_path}")
+            return
+        ret = QMessageBox.question(
+            self, "软件更新",
+            f"新版 v{info['version']} 已安装到「应用程序」。\n\n"
+            "现在启动新版吗？（当前版本会退出，已点列表和进度会保留）")
+        if ret == QMessageBox.Yes:
+            try:
+                import subprocess
+
+                # -n 强制新实例（新旧 bundle id 相同，普通 open 只会
+                # 把正在运行的旧版带到前台）
+                subprocess.Popen(["open", "-n", app_path], close_fds=True)
+            except OSError as e:
+                log(f"[update] launch new app failed {type(e).__name__}: {e}")
+                QMessageBox.warning(
+                    self, "软件更新",
+                    f"新版启动失败，请到「应用程序」里手动打开：\n{app_path}")
+                return
+            log(f"[update] launched new app {app_path}, exiting old")
+            self.close()
+        else:
+            self.statusBar().showMessage(f"新版已安装：{app_path}")
 
     def _on_update_failed(self, msg):
         self._close_update_progress()
@@ -2496,7 +2567,7 @@ class MainWindow(QMainWindow):
         row.addStretch(1)
         box.addLayout(row)
 
-        # v1.5.7：软件自动更新（仅 Windows 版检查 GitHub 新版）
+        # v1.5.7/Mac v1.3：软件自动更新（双平台检查 GitHub 新版）
         row = QHBoxLayout()
         row.addWidget(QLabel(f"软件版本：v{VERSION}"))
         self.auto_update_check = QCheckBox("启动时自动检查软件更新")
@@ -2514,7 +2585,10 @@ class MainWindow(QMainWindow):
         self.remote_check = QCheckBox("开启扫码点歌（手机扫码搜歌、点歌）")
         self.remote_check.setChecked(bool(self.cfg.get("remote_enabled", True)))
         row.addWidget(self.remote_check)
-        row.addWidget(QLabel("手机和电脑需在同一局域网；首次使用防火墙弹窗请点「允许访问」"))
+        row.addWidget(QLabel(
+            "手机和电脑需在同一局域网；首次使用若系统防火墙弹窗请点「允许」"
+            if _IS_DARWIN else
+            "手机和电脑需在同一局域网；首次使用防火墙弹窗请点「允许访问」"))
         row.addStretch(1)
         box.addLayout(row)
 
@@ -2568,6 +2642,7 @@ class MainWindow(QMainWindow):
         c.update_progress.connect(self._on_update_progress)
         c.update_downloaded.connect(self._on_update_downloaded)
         c.update_failed.connect(self._on_update_failed)
+        c.update_installed.connect(self._on_update_installed)
 
     # ── 初始化 ──
     def _init_player_and_db(self):
@@ -2632,7 +2707,7 @@ class MainWindow(QMainWindow):
         # v1.5.8：扫码点歌服务（默认开，设置可关；只绑局域网）
         self._start_remote()
         # v1.5.7：启动后台检查软件更新（可关；连不上静默，不打扰）
-        if not _IS_DARWIN and self.cfg.get("auto_update_check", True):
+        if self.cfg.get("auto_update_check", True):
             QTimer.singleShot(
                 5000, lambda: self.controller.check_update_async(manual=False))
         # v1.1：恢复已点列表并从上次歌曲/进度续播
@@ -3159,7 +3234,9 @@ class MainWindow(QMainWindow):
             box.addWidget(addr)
             hint = QLabel(
                 "手机和电脑要在同一个 WiFi/局域网。\n"
-                "首次使用若 Windows 防火墙弹窗，请点「允许访问」。")
+                + ("首次使用若 macOS 防火墙弹窗问是否允许接受传入连接，"
+                   "请点「允许」。" if _IS_DARWIN else
+                   "首次使用若 Windows 防火墙弹窗，请点「允许访问」。"))
             hint.setAlignment(Qt.AlignCenter)
             box.addWidget(hint)
         else:
@@ -3639,6 +3716,13 @@ def run_selftest():
             "name": "麦动KTV-Windows版-v1.5.8.exe", "size": 1,
             "browser_download_url": "https://example.com/win158.exe"}])]
         assert core.select_windows_update(fake_cn, "1.5.7")["version"] == "1.5.8"
+        # Mac 版资产识别（Mac v1.3）：只认 MaidongKTV-Mac-vX.Y.zip，
+        # Windows EXE 与 prerelease 不算，取最高版本
+        minfo = core.select_mac_update(fake_releases, "1.2")
+        assert minfo and minfo["version"] == "9.9" \
+            and minfo["name"] == "MaidongKTV-Mac-v9.9.zip", f"mac select got {minfo}"
+        assert core.select_mac_update(fake_releases, "9.9") is None
+        assert core.select_mac_update(fake_cn, "1.2") is None
         # 下载校验：本地服务器发假 EXE，大小对得上落盘、对不上丢弃
         blob = b"MZ" + os.urandom(50000)
 
@@ -3683,10 +3767,56 @@ def run_selftest():
                 raise AssertionError("cancel not honored")
             except core.UpdateDownloadError as e:
                 assert "取消" in str(e)
+            # Mac zip 下载落盘用资产原名
+            mac_good = {"version": "9.9", "name": "MaidongKTV-Mac-v9.9.zip",
+                        "size": len(blob),
+                        "url": f"http://127.0.0.1:{server.server_address[1]}/x.zip"}
+            mpath = core.download_update(mac_good, tmpd, session=sess, logger=log)
+            assert os.path.basename(mpath) == "MaidongKTV-Mac-v9.9.zip"
+            assert os.path.getsize(mpath) == len(blob)
         finally:
             server.shutdown()
             shutil.rmtree(tmpd, ignore_errors=True)
-        slog("software update OK (version/asset select/download verify/cancel)")
+        # Mac 安装模拟（仅 macOS：ditto 解压/拷贝 + 去隔离属性）
+        if _IS_DARWIN:
+            import subprocess as _sp
+            import zipfile as _zf
+
+            tmpd = tempfile.mkdtemp(prefix="mac_install_selftest_")
+            try:
+                app_src = os.path.join(tmpd, "MaidongKTV-Mac-v9.9.app",
+                                       "Contents", "MacOS")
+                os.makedirs(app_src)
+                with open(os.path.join(app_src, "MaidongKTV-Mac-v9.9"), "w") as f:
+                    f.write("#!/bin/sh\necho fake\n")
+                os.chmod(os.path.join(app_src, "MaidongKTV-Mac-v9.9"), 0o755)
+                zip_path = os.path.join(tmpd, "MaidongKTV-Mac-v9.9.zip")
+                with _zf.ZipFile(zip_path, "w") as z:
+                    for root, _dirs, files in os.walk(
+                            os.path.join(tmpd, "MaidongKTV-Mac-v9.9.app")):
+                        for fn in files:
+                            p = os.path.join(root, fn)
+                            z.write(p, os.path.relpath(p, tmpd))
+                apps_dir = os.path.join(tmpd, "Applications")
+                dest, to_apps = core.install_mac_update(
+                    zip_path, apps_dir=apps_dir, logger=log)
+                assert to_apps and dest == os.path.join(
+                    apps_dir, "MaidongKTV-Mac-v9.9.app"), dest
+                exe = os.path.join(dest, "Contents", "MacOS",
+                                   "MaidongKTV-Mac-v9.9")
+                assert os.path.isfile(exe) and os.access(exe, os.X_OK), exe
+                # 隔离属性：手动打上再走一遍安装，应被去掉
+                _sp.run(["xattr", "-w", "com.apple.quarantine",
+                         "0081;00000000;Test;", dest], capture_output=True)
+                dest2, _ = core.install_mac_update(
+                    zip_path, apps_dir=apps_dir, logger=log)
+                q = _sp.run(["xattr", "-p", "com.apple.quarantine", dest2],
+                            capture_output=True, text=True)
+                assert q.returncode != 0, "quarantine not removed"
+            finally:
+                shutil.rmtree(tmpd, ignore_errors=True)
+        slog("software update OK (version/asset select/download verify/cancel"
+             + ("/mac install+quarantine" if _IS_DARWIN else "") + ")")
     except Exception as e:
         slog(f"FAIL software update {type(e).__name__}: {e}")
         return finish(1)
