@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/jj5437-commits/maidong-ktv-windows?label=%E6%9C%80%E6%96%B0%E7%89%88)](https://github.com/jj5437-commits/maidong-ktv-windows/releases/latest)
 [![下载](https://img.shields.io/github/downloads/jj5437-commits/maidong-ktv-windows/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F)](https://github.com/jj5437-commits/maidong-ktv-windows/releases)
 
-[⬇️ 下载 Windows 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.8) · [⬇️ 下载 macOS 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/Mac-1.2) · [原项目（安卓电视版）](https://github.com/ktv668899/maidong-ktv)
+[⬇️ 下载 Windows 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/1.5.8) · [⬇️ 下载 macOS 版](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/mac-1.3) · [原项目（安卓电视版）](https://github.com/ktv668899/maidong-ktv)
 
 </div>
 
@@ -77,7 +77,7 @@
 
 ### macOS（Apple Silicon）
 
-1. 到 [Mac v1.2 发布页](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/Mac-1.2) 下载 `MaidongKTV-Mac-v1.2.zip`，解压后把 `MaidongKTV-Mac-v1.2.app` 拖到“应用程序”
+1. 到 [Mac v1.3 发布页](https://github.com/jj5437-commits/maidong-ktv-windows/releases/tag/mac-1.3) 下载 `MaidongKTV-Mac-v1.3.zip`，解压后把 `MaidongKTV-Mac-v1.3.app` 拖到“应用程序”
 2. 双击运行。首次启动会提示下载曲库（约 430MB，解压后约 1GB，
    存 `~/Library/Application Support/MaidongKTVWin/`）
 3. 搜歌 → 点歌 → 开唱
