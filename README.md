@@ -33,6 +33,10 @@
 
 ![麦动KTV播放画面分离](docs/screenshots/04-detached-video.svg)
 
+### 扫码点歌
+
+![麦动KTV扫码点歌](docs/screenshots/05-qr-order.svg)
+
 ## ✨ 功能
 
 - **71 万首云端曲库**：首次启动自动下载曲库索引，之后搜歌点歌即下即唱
